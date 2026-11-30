@@ -417,7 +417,8 @@ async fn session(
 
     // 3. items and acks, until bye
     let mut tally = Tally::default();
-    let ended = exchange(connection, send, recv, state, endpoint_id, &phone, claim.cancel, &mut tally).await;
+    let peer = Peer { connection, state, endpoint_id, phone: &phone };
+    let ended = exchange(&peer, send, recv, claim.cancel, &mut tally).await;
 
     let last_path = path_kind(connection);
     let path = if first_path == last_path { last_path.to_string() } else { format!("{first_path} then {last_path}") };
@@ -471,18 +472,24 @@ struct Tally {
     rejected: usize,
 }
 
+/// Who is on the other end of an admitted session.
+struct Peer<'a> {
+    connection: &'a Connection,
+    state: &'a Arc<LinkState>,
+    endpoint_id: &'a str,
+    phone: &'a PhoneInfo,
+}
+
 /// The items and acks of a session. Returns how it ended: `bye`, `closed` (the phone went
 /// away without saying so) or `idle`.
 async fn exchange(
-    connection: &Connection,
+    peer: &Peer<'_>,
     send: &mut SendStream,
     recv: &mut RecvStream,
-    state: &Arc<LinkState>,
-    endpoint_id: &str,
-    phone: &PhoneInfo,
     mut cancel: watch::Receiver<bool>,
     tally: &mut Tally,
 ) -> Result<&'static str> {
+    let Peer { connection, state, endpoint_id, phone } = *peer;
     let short = short_id(endpoint_id);
     let mut seen_path = path_kind(connection).to_string();
     loop {

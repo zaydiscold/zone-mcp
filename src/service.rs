@@ -514,7 +514,18 @@ pub fn start() -> Result<()> {
     if !start_through_item()? {
         crate::background::start_keeper(None)?;
     }
-    if crate::background::wait_until_running(&dir, std::time::Duration::from_secs(20)) {
+    #[cfg(target_os = "macos")]
+    if !crate::background::wait_until_running(&dir, std::time::Duration::from_secs(5)) {
+        // After a binary replacement, macOS launchd can keep a stale BTM registration until
+        // the plist is booted out and bootstrapped again.
+        if this_folders_item().is_some()
+            && let (Ok(domain), Ok(plist)) = (launchd_domain(), launchd_plist_path())
+        {
+            let _ = run("launchctl", &["bootout", &format!("{domain}/{LAUNCHD_LABEL}")]);
+            let _ = run("launchctl", &["bootstrap", &domain, &plist.to_string_lossy()]);
+        }
+    }
+    if crate::background::wait_until_running(&dir, std::time::Duration::from_secs(15)) {
         println!("zone is running. `zone status` says more, `zone stop` stops it.");
         Ok(())
     } else {

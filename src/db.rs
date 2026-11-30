@@ -759,6 +759,12 @@ impl Db {
         Ok(answer == "ok")
     }
 
+    /// Folds the WAL back into the main database file and truncates it when no other reader
+    /// holds an older snapshot. Harmless if another reader is active.
+    pub fn checkpoint_truncate(&self) {
+        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    }
+
     /// Starts a write. Writers take the library's write lock at once (IMMEDIATE), so that two
     /// programs never both read and then both wait to write.
     ///

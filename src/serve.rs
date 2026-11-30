@@ -88,6 +88,8 @@ pub async fn run(options: Options) -> Result<std::process::ExitCode> {
     crate::log::init(&paths::log_file(&dir), !options.quiet);
 
     let db = Db::open_default()?;
+    // Trim any WAL left over from earlier sessions before serving.
+    db.checkpoint_truncate();
     let database_id = db.database_id()?;
     // Pairing codes that ran out while zone was not running.
     db.delete_expired_offers(paths::now_unix())?;
