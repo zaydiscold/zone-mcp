@@ -422,7 +422,7 @@ pre.preview { margin: 0; height: 240px; overflow: auto; padding: 12px 14px; bord
     <a class="mark" href="#/" aria-label="Zone, home">zone<span class="dot" aria-hidden="true"></span></a>
     <nav class="tabs" id="tabs" aria-label="Views"></nav>
     <label class="search">
-      <svg class="i" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><circle cx="7" cy="7" r="4.7"/><path d="M10.6 10.6 14 14"/></svg>
+      <svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 10a7 7 0 1 0 14 0a7 7 0 1 0-14 0m18 11l-6-6"/></svg>
       <input id="q" type="search" placeholder="Search everything you said" autocomplete="off" spellcheck="false" aria-label="Search" aria-keyshortcuts="/">
       <kbd aria-hidden="true">/</kbd>
     </label>
@@ -430,7 +430,7 @@ pre.preview { margin: 0; height: 240px; overflow: auto; padding: 12px 14px; bord
       <button class="device" id="device" type="button" aria-haspopup="true" aria-expanded="false" title="Your phones. The light is filled when a phone is paired and pulses when something arrives from it."><span class="light off" id="light"></span><span id="deviceText">Loading</span></button>
       <div class="pop" id="devices" hidden></div>
     </div>
-    <a class="iconbtn" href="/flash" title="Flash: send from the phone's screen to this computer's camera, with no network" aria-label="Flash"><svg class="i" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true"><path d="M9.2 1.75 3.5 9.1h4.1l-.8 5.15L12.5 6.9H8.4z"/></svg></a>
+    <a class="iconbtn" href="/flash" title="Flash: send from the phone's screen to this computer's camera, with no network" aria-label="Flash"><svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 3v7h6l-8 11v-7H5z"/></svg></a>
     <button class="iconbtn" id="keysOpen" type="button" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts"><kbd>?</kbd></button>
   </div>
 </header>
@@ -506,28 +506,29 @@ pre.preview { margin: 0; height: 240px; overflow: auto; padding: 12px 14px; bord
   }
   const btn = (cls, label, onclick, attrs) => h("button", Object.assign({ class: cls, type: "button", onclick }, attrs || {}), label);
   const NS = "http://www.w3.org/2000/svg";
+  // Tabler Icons (MIT), on their 24px grid. Source, license and how to add one: assets/ICONS.md.
   const ICONS = {
-    dictation: '<path d="M2.5 7v2M5 5v6M7.5 2.75v10.5M10 5v6M12.5 6.5v3"/>',
-    note: '<rect x="3" y="2.25" width="10" height="11.5" rx="2"/><path d="M5.75 5.75h4.5M5.75 8h4.5M5.75 10.25h2.75"/>',
-    meeting: '<circle cx="6" cy="5.5" r="2.25"/><path d="M1.75 13c.4-2.3 2.1-3.6 4.25-3.6s3.85 1.3 4.25 3.6"/><path d="M10.6 3.4a2.2 2.2 0 1 1 .4 4.3M11.6 9.6c1.4.4 2.4 1.5 2.65 3.4"/>',
-    clip: '<rect x="3.25" y="3" width="9.5" height="11" rx="2"/><path d="M6 3V2.5c0-.4.3-.75.75-.75h2.5c.4 0 .75.35.75.75V3c0 .4-.3.75-.75.75h-2.5C6.35 3.75 6 3.4 6 3z"/><path d="M5.75 7.5h4.5M5.75 10h3"/>',
-    check: '<path d="M3.5 8.4 6.6 11.5 12.5 4.8" stroke-width="2"/>',
-    copy: '<rect x="5.25" y="5.25" width="8" height="8.5" rx="1.75"/><path d="M10.75 5.25v-1.5c0-.83-.67-1.5-1.5-1.5h-5c-.83 0-1.5.67-1.5 1.5v5.5c0 .83.67 1.5 1.5 1.5h1"/>',
-    out: '<path d="M8 10V2.5M5 5.25 8 2.25l3 3M3 9.75v2.5c0 .83.67 1.5 1.5 1.5h7c.83 0 1.5-.67 1.5-1.5v-2.5"/>',
-    trash: '<path d="M2.75 4.25h10.5M6.25 4.25v-1.5h3.5v1.5M4.25 4.25l.6 8.1c.06.8.72 1.4 1.5 1.4h3.3c.78 0 1.44-.6 1.5-1.4l.6-8.1"/>',
-    pick: '<rect x="2.75" y="2.75" width="10.5" height="10.5" rx="2.5"/>',
-    pen: '<path d="M10.6 2.9 13.1 5.4 5.6 12.9l-3 .5.5-3z"/>',
-    down: '<path d="M4 6.25 8 10l4-3.75"/>',
-    left: '<path d="M10 3.5 5.5 8l4.5 4.5"/>',
-    right: '<path d="M6 3.5 10.5 8 6 12.5"/>',
-    gear: '<circle cx="8" cy="8" r="2.1"/><path d="M8 1.9v1.6M8 12.5v1.6M1.9 8h1.6M12.5 8h1.6M3.7 3.7l1.1 1.1M11.2 11.2l1.1 1.1M3.7 12.3l1.1-1.1M11.2 4.8l1.1-1.1"/>',
-    home: '<path d="M2.5 7.5 8 2.75l5.5 4.75v5.25c0 .55-.45 1-1 1h-9c-.55 0-1-.45-1-1z"/>',
-    stats: '<path d="M3 13V8.5M6.5 13V3M10 13V6.5M13.5 13v-3"/>',
-    clock: '<circle cx="8" cy="8" r="5.5"/><path d="M8 4.75V8l2.25 1.5"/>',
-    phone: '<rect x="4.25" y="1.75" width="7.5" height="12.5" rx="2"/><path d="M7 12h2"/>',
+    dictation: '<path d="M4 10.5v3M8 7v10m4-9v8m4-12v16m4-10v4"/>',
+    note: '<path d="m13 20l7-7m-7 7v-6a1 1 0 0 1 1-1h6V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2z"/>',
+    meeting: '<path d="M5 7a4 4 0 1 0 8 0a4 4 0 1 0-8 0M3 21v-2a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v2m1-17.87a4 4 0 0 1 0 7.75M21 21v-2a4 4 0 0 0-3-3.85"/>',
+    clip: '<path d="M9 5H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2"/><path d="M9 5a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2a2 2 0 0 1-2 2h-2a2 2 0 0 1-2-2m0 7h6m-6 4h6"/>',
+    check: '<path d="m5 12l5 5L20 7" stroke-width="3"/>',
+    copy: '<path d="M7 9.667A2.667 2.667 0 0 1 9.667 7h8.666A2.667 2.667 0 0 1 21 9.667v8.666A2.667 2.667 0 0 1 18.333 21H9.667A2.667 2.667 0 0 1 7 18.333z"/><path d="M4.012 16.737A2 2 0 0 1 3 15V5c0-1.1.9-2 2-2h10c.75 0 1.158.385 1.5 1"/>',
+    out: '<path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2M7 9l5-5l5 5m-5-5v12"/>',
+    trash: '<path d="M4 7h16m-10 4v6m4-6v6M5 7l1 12a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2l1-12M9 7V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v3"/>',
+    pick: '<path d="M3 5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
+    pen: '<path d="M4 20h4L18.5 9.5a2.828 2.828 0 1 0-4-4L4 16zm9.5-13.5l4 4"/>',
+    down: '<path d="m6 9l6 6l6-6"/>',
+    left: '<path d="m15 6l-6 6l6 6"/>',
+    right: '<path d="m9 6l6 6l-6 6"/>',
+    gear: '<path d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 0 0 2.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 0 0 1.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 0 0-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 0 0-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 0 0-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 0 0-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 0 0 1.066-2.573c-.94-1.543.826-3.31 2.37-2.37c1 .608 2.296.07 2.572-1.065"/><path d="M9 12a3 3 0 1 0 6 0a3 3 0 0 0-6 0"/>',
+    home: '<path d="M5 12H3l9-9l9 9h-2M5 12v7a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-7"/><path d="M9 21v-6a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v6"/>',
+    stats: '<path d="M3 13a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1zm12-4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1h-4a1 1 0 0 1-1-1zM9 5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1h-4a1 1 0 0 1-1-1zM4 20h14"/>',
+    clock: '<path d="M3 12a9 9 0 1 0 18 0a9 9 0 0 0-18 0"/><path d="M12 7v5l3 3"/>',
+    phone: '<path d="M6 5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2zm5-1h2m-1 13v.01"/>',
   };
   function icon(name) {
-    const node = new DOMParser().parseFromString('<svg xmlns="' + NS + '" class="i" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + (ICONS[name] || "") + "</svg>", "image/svg+xml").documentElement;
+    const node = new DOMParser().parseFromString('<svg xmlns="' + NS + '" class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + (ICONS[name] || "") + "</svg>", "image/svg+xml").documentElement;
     return document.importNode(node, true);
   }
 
