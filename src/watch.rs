@@ -244,10 +244,25 @@ impl Watcher {
             let mut db = self.db.lock().map_err(|_| anyhow!("the library is unavailable"))?;
             // Read again under the lock: `zone backup-folder` may have imported meanwhile.
             let mut seen = read_seen(&db)?;
+            let mut written_seen: std::collections::BTreeMap<String, (f64, usize)> = db
+                .meta_get("backup_written")?
+                .and_then(|text| serde_json::from_str(&text).ok())
+                .unwrap_or_default();
             let mut dirty = false;
+            let mut written_dirty = false;
             for found in scanned {
                 match found.parsed {
                     Ok(parsed) => {
+                        // iCloud re-downloads an unchanged file with a new mtime; skip re-merging
+                        // thousands of items when the phone's own backup timestamp and item count
+                        // have not moved.
+                        if let Some(written) = parsed.written_at.filter(|t| t.is_finite())
+                            && written_seen.get(&found.key).is_some_and(|(prev, count)| (*prev - written).abs() < 1e-6 && *count == parsed.items.len())
+                        {
+                            seen.insert(found.key, found.signature);
+                            dirty = true;
+                            continue;
+                        }
                         let report = backup::apply_parsed(&mut db, &found.manifest, &parsed, now)?;
                         report.record_event(&db, "watch");
                         info!(
@@ -259,6 +274,10 @@ impl Watcher {
                             report.applied.replaced,
                             report.applied.unchanged + report.applied.kept_newer
                         );
+                        if let Some(written) = parsed.written_at.filter(|t| t.is_finite()) {
+                            written_seen.insert(found.key.clone(), (written, parsed.items.len()));
+                            written_dirty = true;
+                        }
                         seen.insert(found.key, found.signature);
                         dirty = true;
                     }
@@ -268,6 +287,9 @@ impl Watcher {
             }
             if dirty {
                 db.meta_set("backup_seen", &serde_json::to_string(&seen).context("cannot record the backup state")?)?;
+            }
+            if written_dirty {
+                db.meta_set("backup_written", &serde_json::to_string(&written_seen).context("cannot record the backup times")?)?;
             }
         }
         self.publish(Some(BackupWatch { folder: Some(folder.to_string()), read_started_at: None, read_finished_at: Some(now), error: None }), true);

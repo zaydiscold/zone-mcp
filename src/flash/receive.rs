@@ -716,7 +716,7 @@ fn import_inner(db: &mut Db, shape: &Shape, sealed: &[u8], now: f64) -> Result<S
     let batches: Vec<&[crate::item::Item]> = if flash.items.is_empty() { vec![empty] } else { flash.items.chunks(BATCH).collect() };
     let mut changed = 0;
     for batch in batches {
-        let (applied, arrived) = db.apply_items_noting(batch, &delivery).map_err(Problem::Storage)?;
+        let (applied, arrived) = db.apply_items_noting_sealed(batch, &delivery, flash.sealed_at).map_err(Problem::Storage)?;
         // Clips go in the feed. A Flash never puts one on the clipboard.
         let arrival = crate::clip::Arrival { carrier: Carrier::Flash, device: flash.phone.name.as_deref(), device_id: Some(&device), now };
         crate::clip::arrived(db, batch, &arrived, &arrival);

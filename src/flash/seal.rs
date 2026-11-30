@@ -23,6 +23,8 @@ pub struct Flash {
     pub items: Vec<Item>,
     /// Items without an id, kind or time: they cannot be stored.
     pub rejected: usize,
+    /// When the phone sealed this flash (Unix seconds), if present.
+    pub sealed_at: Option<f64>,
     /// The items checked against the phone's own summary of them, when it sent one.
     pub check: super::check::Check,
 }
@@ -98,8 +100,9 @@ pub fn parse(json: &[u8]) -> Result<Flash> {
             Err(_) => rejected += 1,
         }
     }
+    let sealed_at = value.get("sealed_at").and_then(Value::as_f64).filter(|t| t.is_finite());
     let check = super::check::examine(&value, entries);
-    Ok(Flash { phone, items, rejected, check })
+    Ok(Flash { phone, items, rejected, sealed_at, check })
 }
 
 /// The flash key as bytes, from the 64 hex characters it is stored as.

@@ -534,8 +534,8 @@ async fn exchange(
                         let now = paths::now_unix();
                         let mut db = db.lock().map_err(poisoned)?;
                         let delivery = Delivery { carrier: Carrier::Link, device_id: device_id.as_deref(), received_at: now };
-                        // Committed before the ack is written.
-                        let (applied, changed) = db.apply_items_noting(&parsed, &delivery)?;
+                        // Committed and synced to disk before the ack is written.
+                        let (applied, changed) = db.apply_items_durable(&parsed, &delivery)?;
                         // Counts what was new to this library, so sending an item twice counts once.
                         db.record_delivery(&endpoint_id, applied.changed(), Some(path), now)?;
                         // A clip the person just sent goes in the feed, and on the clipboard

@@ -682,6 +682,8 @@ impl Db {
         // WAL lets the daemon write while `zone mcp` and the command line read.
         let _mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
+        // Keep the WAL file bounded on checkpoints so it does not outgrow the library itself.
+        conn.pragma_update(None, "journal_size_limit", 4 * 1024 * 1024)?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if version > SCHEMA_VERSION {
@@ -821,12 +823,32 @@ impl Db {
     /// positions in `items` of those that were new here or replaced a different version.
     /// An item that was already here unchanged (a resend) is not among them.
     pub fn apply_items_noting(&mut self, items: &[Item], delivery: &Delivery<'_>) -> Result<(Applied, Vec<usize>)> {
+        self.apply_items_noting_sealed(items, delivery, None)
+    }
+
+    /// [`Db::apply_items_noting`], syncing the commit to disk before returning so a power cut
+    /// right after an `ack` cannot lose a batch the phone will not resend.
+    pub fn apply_items_durable(&mut self, items: &[Item], delivery: &Delivery<'_>) -> Result<(Applied, Vec<usize>)> {
+        let toggle = self.conn.is_autocommit();
+        if toggle {
+            let _ = self.conn.pragma_update(None, "synchronous", "FULL");
+        }
+        let outcome = self.apply_items_noting_sealed(items, delivery, None);
+        if toggle {
+            let _ = self.conn.pragma_update(None, "synchronous", "NORMAL");
+        }
+        outcome
+    }
+
+    /// [`Db::apply_items_noting`], with an optional `sealed_at` timestamp (for Flash) so an
+    /// older Flash never overwrites a newer edit or deletion that Link already delivered.
+    pub fn apply_items_noting_sealed(&mut self, items: &[Item], delivery: &Delivery<'_>, sealed_at: Option<f64>) -> Result<(Applied, Vec<usize>)> {
         let tx = self.write()?;
         let mut applied = Applied::default();
         let mut arrived = Vec::new();
         for (index, item) in items.iter().enumerate() {
             let before = applied.changed();
-            apply_one(&tx, item, delivery, &mut applied)?;
+            apply_one(&tx, item, delivery, sealed_at, &mut applied)?;
             if applied.changed() > before {
                 arrived.push(index);
             }
@@ -1894,7 +1916,7 @@ fn stored_flash_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredFlash> {
     })
 }
 
-fn apply_one(tx: &Connection, item: &Item, delivery: &Delivery<'_>, applied: &mut Applied) -> Result<()> {
+fn apply_one(tx: &Connection, item: &Item, delivery: &Delivery<'_>, sealed_at: Option<f64>, applied: &mut Applied) -> Result<()> {
     let stored = tx
         .query_row(
             "SELECT updated_at, deleted, kind, source, created_at, text, title, duration_s, engine, status, extra, rev \
@@ -1946,6 +1968,12 @@ fn apply_one(tx: &Connection, item: &Item, delivery: &Delivery<'_>, applied: &mu
 
     let decision = if comes_back {
         Decision::Replace
+    } else if delivery.carrier == Carrier::Flash
+        && let Some(sealed) = sealed_at
+        && stored.as_ref().is_some_and(|s| s.updated_at > sealed)
+    {
+        // A Flash sealed before a newer Link edit or deletion must not wind the row back.
+        Decision::Keep
     } else {
         merge_decision(delivery.carrier, stored.as_ref().map(|s| (s.updated_at, s.deleted)), item.updated_at, item.deleted)
     };
@@ -2661,6 +2689,15 @@ mod tests {
         assert_eq!((a.replaced, a.kept_newer), (1, 0));
         let row = db.get("A").unwrap().unwrap();
         assert_eq!((row.text.as_str(), row.updated_at), ("older words", 9.0));
+
+        // A Flash sealed before a newer Link deletion does not resurrect the deleted item.
+        let del = Item { deleted: true, text: String::new(), updated_at: 20.0, ..item("A", 20.0, "") };
+        db.apply_items(&[del], &link(21.0)).unwrap();
+        let (a, _) = db.apply_items_noting_sealed(&[item("A", 15.0, "stale flash")], &flash(22.0), Some(18.0)).unwrap();
+        assert_eq!((a.replaced, a.kept_newer), (0, 1));
+        assert!(db.get("A").unwrap().unwrap().deleted);
+        // Put the live row back for the rest of the test.
+        db.apply_items(&[item("A", 9.0, "older words")], &link(23.0)).unwrap();
 
         // Equal time, different content: replaced.
         let a = db.apply_items(&[item("A", 9.0, "second")], &link(3.0)).unwrap();

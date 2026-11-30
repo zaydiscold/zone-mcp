@@ -353,7 +353,7 @@ dialog::backdrop { background: rgba(20, 20, 20, 0.6); }
 .linkrow { display: flex; gap: 8px; }
 .linkrow input { flex: 1; min-width: 0; height: 32px; padding: 0 12px; border-radius: 10px; border: 0; background: var(--field); box-shadow: inset 0 0 0 1px var(--rule); color: var(--muted); font: 12px var(--mono); }
 .sheet .actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 10px; margin-top: 20px; }
-.err { margin: 0 0 16px; padding: 2px 0 2px 14px; border-left: 2px solid var(--alarm); color: var(--ink); font-size: 14px; }
+.err { margin: 0 0 16px; padding: 10px 14px; border-radius: 10px; box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--alarm) 40%, transparent); background: color-mix(in srgb, var(--alarm) 8%, transparent); color: var(--ink); font-size: 14px; }
 .opts { display: flex; flex-wrap: wrap; gap: 10px 14px; margin-bottom: 12px; }
 pre.preview { margin: 0; height: 240px; overflow: auto; padding: 12px 14px; border-radius: 10px; background: var(--field); box-shadow: inset 0 0 0 1px var(--rule); font: 12px/1.55 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 .keys { display: grid; grid-template-columns: auto 1fr; gap: 8px 16px; font-size: 13.5px; align-items: center; }
@@ -402,7 +402,9 @@ pre.preview { margin: 0; height: 240px; overflow: auto; padding: 12px 14px; bord
 @media (prefers-reduced-motion: no-preference) {
   .choice, .seg button, .day-cell, .button, .tab, .device, .iconbtn, .check { transition: background-color 0.2s, color 0.2s, opacity 0.2s, transform 0.2s; }
   dialog[open], .toast, .selbar, .fresh:not([hidden]), .pop { animation: rise 0.45s var(--settle); }
+  #view.settled { animation: settle 0.28s var(--settle); }
   @keyframes rise { from { opacity: 0; translate: 0 8px; } to { opacity: 1; translate: 0 0; } }
+  @keyframes settle { from { opacity: 0; translate: 0 4px; } to { opacity: 1; translate: 0 0; } }
 }
 @media (prefers-reduced-motion: reduce) {
   .row.arrived .text, .row.arrived h3 { animation: none; }
@@ -716,7 +718,9 @@ pre.preview { margin: 0; height: 240px; overflow: auto; padding: 12px 14px; bord
     const kept = {};
     document.querySelectorAll("[data-scroll]").forEach((el) => { kept[el.dataset.scroll] = el.scrollTop; });
     const fresh = S.lastView !== R.view + "/" + R.arg;
-    $("view").replaceChildren(node);
+    const viewEl = $("view");
+    viewEl.replaceChildren(node);
+    if (fresh) { viewEl.classList.remove("settled"); void viewEl.offsetWidth; viewEl.classList.add("settled"); }
     document.querySelectorAll("[data-scroll]").forEach((el) => { if (kept[el.dataset.scroll]) el.scrollTop = kept[el.dataset.scroll]; });
     if (fresh) { window.scrollTo(0, 0); clearSelection(); }
     S.lastView = R.view + "/" + R.arg;

@@ -143,14 +143,18 @@ pub fn import_manifest(db: &mut Db, manifest: &Path, now: f64) -> Result<ImportR
 
 /// Merges a backup that has already been read. Touches the library only, never the folder.
 pub fn apply_parsed(db: &mut Db, manifest: &Path, parsed: &Parsed, now: f64) -> Result<ImportReport> {
+    let previous = db.meta_f64("last_sync_backup")?;
     let delivery = Delivery { carrier: Carrier::Backup, device_id: None, received_at: now };
     let applied = db.apply_items(&parsed.items, &delivery)?;
     // The backup's time is when the phone wrote it, not when this computer read it again.
     // iCloud re-downloads an unchanged file now and then, and a re-read is not news: stamped
     // with the read time, "backup 2 min ago" outranked "iPhone, synced 8 h ago" in the menu and
-    // hid that the phone had not been heard from. A time ahead of this clock counts as now.
+    // hid that the phone had not been heard from. With more than one backup in the folder, keep
+    // the newest phone time rather than letting an older copy win because it was read last.
     if let Some(written) = parsed.written_at.filter(|t| t.is_finite()) {
-        db.meta_set("last_sync_backup", &written.min(now).to_string())?;
+        let clamped = written.min(now);
+        let newest = previous.map(|p| p.max(clamped)).unwrap_or(clamped);
+        db.meta_set("last_sync_backup", &newest.to_string())?;
     }
     Ok(ImportReport {
         manifest: manifest.to_path_buf(),
@@ -608,6 +612,13 @@ mod tests {
 
         // iCloud downloads the same file again an hour later: still the phone's time.
         import_path(&mut db, &package, written + 3600.0).unwrap();
+        assert_eq!(db.meta_f64("last_sync_backup").unwrap(), Some(written));
+
+        // An older backup read afterwards does not pull the recorded backup time backward.
+        let mut older = fixture();
+        older["createdAt"] = json!(816317953.440582 - 7200.0);
+        let older_pkg = write_package(dir.path(), "Older.zonebackup", &older);
+        import_path(&mut db, &older_pkg, written + 4000.0).unwrap();
         assert_eq!(db.meta_f64("last_sync_backup").unwrap(), Some(written));
     }
 

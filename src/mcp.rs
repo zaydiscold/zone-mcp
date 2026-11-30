@@ -17,10 +17,11 @@ use rmcp::{
     ErrorData, ServerHandler, ServiceExt,
     model::{
         CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, GetPromptRequestParams, GetPromptResponse,
-        GetPromptResult, Implementation, JsonObject, ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult,
-        ListToolsResult, PaginatedRequestParams, Prompt, PromptArgument, PromptMessage, ReadResourceRequestParams,
-        ReadResourceResponse, ReadResourceResult, Resource, ResourceContents, ResourceTemplate, Role, ServerCapabilities,
-        ServerConfig, Tool, ToolAnnotations,
+        GetPromptResult, GetSkillRequestParams, GetSkillResult, Implementation, JsonObject, ListPromptsResult,
+        ListResourceTemplatesResult, ListResourcesResult, ListSkillsResult, ListToolsResult, PaginatedRequestParams, Prompt,
+        PromptArgument, PromptMessage, ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Resource,
+        ResourceContents, ResourceTemplate, Role, ServerCapabilities, ServerConfig, Skill, SkillFrontmatter, SkillResource,
+        SkillResources, Tool, ToolAnnotations,
     },
     service::{NotificationContext, RequestContext, RoleServer},
     transport::stdio,
@@ -39,6 +40,42 @@ const WATCH_EVERY: Duration = Duration::from_secs(2);
 /// The one tool a server offers while agent access is off. It has the name of the tool agents
 /// call first anyway, so one that tries finds out why at once.
 const OFF_TOOL: &str = "sync_status";
+
+/// The built-in skill served over SEP-2640 (`io.modelcontextprotocol/skills`).
+const SKILL_URI: &str = "skill://zone/SKILL.md";
+const SKILL_NAME: &str = "zone";
+const SKILL_DESCRIPTION: &str =
+    "Read and triage the person's spoken library from the Zone iPhone app: voice notes, dictations, meeting transcripts and clips.";
+
+/// Renders the built-in `SKILL.md` for this server's access level, ending with a newline.
+fn skill_markdown(access: &Access) -> String {
+    let mut out = format!(
+        "---\nname: {SKILL_NAME}\ndescription: {SKILL_DESCRIPTION}\n---\n\n\
+         # Zone\n\n{}\n\n\
+         ## Workflows\n\n\
+         - **Triage voice notes:** Call `list_items` with `kinds: [\"note\"]`, `unprocessed_only: true`, and `order: \"oldest\"` (follow `next_cursor` until empty). Use `get_items` for any note marked cut. Group actions into a concise checklist with each note's date. {}\n\
+         - **Read the latest clip (\"the thing I just sent you\"):** Call `list_items` with `kinds: [\"clip\"]` and `limit: 1`, or read resource `zone://clip/latest`. Clips are exact text, not speech.\n\
+         - **Summarize a meeting:** Call `list_items` with `kinds: [\"meeting\"]` (and `when` if a time was given), then `get_items` for the full transcript (`Speaker: words`). Pull out decisions, open questions, and action items.\n\
+         - **Search speech:** Call `search_items`. It handles plurals, word forms, and misheard words from speech recognition. Fix obvious recognition mistakes from context and quote only as much as the task needs.\n",
+        tools::instructions(&access.scope),
+        if access.read_only {
+            "This connection is read-only, so list the covered note ids instead of calling `mark_processed`."
+        } else {
+            "Once the person agrees, call `mark_processed` on the covered note ids so they do not come back."
+        },
+    );
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+fn built_in_skill(access: &Access) -> Skill {
+    let body = skill_markdown(access);
+    let frontmatter = SkillFrontmatter::new(SKILL_NAME, SKILL_DESCRIPTION);
+    let resource = SkillResource::from_bytes(SKILL_URI, body.as_bytes());
+    Skill::new(SKILL_URI, frontmatter, SkillResources::Files(vec![resource]))
+}
 
 pub struct ZoneServer {
     db: Arc<Mutex<Db>>,
@@ -122,6 +159,7 @@ impl ServerHandler for ZoneServer {
             .enable_prompts_list_changed()
             .enable_resources()
             .enable_resources_list_changed()
+            .enable_skills()
             .build();
         let instructions = if self.agents_on() { tools::instructions(&self.access.scope) } else { agents::off_message() };
         ServerConfig::new(capabilities)
@@ -238,6 +276,31 @@ impl ServerHandler for ZoneServer {
         Ok(ListResourceTemplatesResult::with_all_items(list))
     }
 
+    async fn list_skills(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListSkillsResult, ErrorData> {
+        if !self.agents_on() {
+            return Ok(ListSkillsResult::default());
+        }
+        Ok(ListSkillsResult::with_all_items(vec![built_in_skill(&self.access)]))
+    }
+
+    async fn get_skill(
+        &self,
+        request: GetSkillRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<GetSkillResult, ErrorData> {
+        if !self.agents_on() {
+            return Err(ErrorData::invalid_request(agents::off_message(), None));
+        }
+        if request.uri != SKILL_URI {
+            return Err(ErrorData::invalid_params(format!("no skill is served at \"{}\". This server offers: {SKILL_URI}", request.uri), None));
+        }
+        Ok(GetSkillResult::new(built_in_skill(&self.access)))
+    }
+
     async fn read_resource(
         &self,
         request: ReadResourceRequestParams,
@@ -245,6 +308,10 @@ impl ServerHandler for ZoneServer {
     ) -> Result<ReadResourceResponse, ErrorData> {
         if !self.agents_on() {
             return Err(ErrorData::invalid_request(agents::off_message(), None));
+        }
+        if request.uri == SKILL_URI {
+            let text = skill_markdown(&self.access);
+            return Ok(ReadResourceResult::new(vec![ResourceContents::text(text, request.uri).with_mime_type("text/markdown")]).into());
         }
         let text = {
             let db = self.db.lock().map_err(|_| ErrorData::internal_error("the library is unavailable", None))?;
@@ -322,5 +389,22 @@ mod tests {
         assert!(remember_switch(&told, false, true));
         assert!(!told.load(Ordering::SeqCst));
         assert!(remember_switch(&told, false, false), "nothing to say when the client already has this position");
+    }
+
+    #[test]
+    fn the_built_in_skill_is_valid_and_honours_read_only() {
+        let rw = Access::default();
+        let skill = built_in_skill(&rw);
+        skill.validate().expect("skill entry passes SEP-2640 validation");
+        let md = skill_markdown(&rw);
+        assert!(md.starts_with("---\nname: zone\n") && md.ends_with('\n'));
+        assert!(md.contains("call `mark_processed`"));
+        let SkillResources::Files(files) = &skill.resources else { panic!("expected file manifest") };
+        assert_eq!(files.len(), 1);
+        files[0].verify(md.as_bytes()).expect("digest and size match SKILL.md");
+
+        let ro = Access { read_only: true, ..Access::default() };
+        let ro_md = skill_markdown(&ro);
+        assert!(ro_md.contains("read-only"));
     }
 }
