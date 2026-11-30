@@ -1,0 +1,12 @@
+#!/bin/sh
+# Runs check.mjs, installing the pinned tla-ts from package-lock.json on the
+# first run. Needs Node 20 or later, or Bun.
+set -e
+dir=$(cd "$(dirname "$0")" && pwd)
+if [ ! -d "$dir/node_modules/tla-ts" ]; then
+  (cd "$dir" && npm ci --no-audit --no-fund >/dev/null)
+fi
+if command -v node >/dev/null 2>&1; then
+  exec node "$dir/check.mjs" "$@"
+fi
+exec bun "$dir/check.mjs" "$@"

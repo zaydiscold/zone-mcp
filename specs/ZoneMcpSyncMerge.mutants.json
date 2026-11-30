@@ -1,0 +1,22 @@
+[
+  {
+    "name": "Flash omits sealed_at guard and overwrites newer Link edit",
+    "replace": [
+      [
+        "  /\\ LET staleFlash == storedUpdatedAt > 0 /\\ storedUpdatedAt > s",
+        "  /\\ LET staleFlash == FALSE"
+      ]
+    ],
+    "expect": "NoStaleFlashOverwrite"
+  },
+  {
+    "name": "agents::set_enabled splits setting write and event write across transactions",
+    "replace": [
+      [
+        "ToggleAgents ==\n  /\\ agentsEnabled' = ~agentsEnabled\n  /\\ agentsEventOn' = ~agentsEnabled",
+        "ToggleAgents ==\n  /\\ agentsEnabled' = ~agentsEnabled\n  /\\ UNCHANGED agentsEventOn"
+      ]
+    ],
+    "expect": "AgentsEventMatchesSetting"
+  }
+]
