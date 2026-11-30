@@ -41,7 +41,7 @@ struct PopoverView: View {
     var onHeight: (CGFloat) -> Void = { _ in }
     @Environment(\.colorScheme) private var scheme
 
-    static let width: CGFloat = 412
+    static let width: CGFloat = 456
 
     var body: some View {
         VStack(spacing: 0) {
@@ -86,7 +86,7 @@ private struct MainPage: View {
     @Environment(\.colorScheme) private var scheme
 
     /// One row of the list, and of the notes above it.
-    static let rowHeight: CGFloat = 30
+    static let rowHeight: CGFloat = 36
 
     var body: some View {
         VStack(spacing: 0) {
@@ -187,7 +187,7 @@ private struct MainPage: View {
                     HStack(spacing: 7) {
                         stateLight
                         Text(model.headline)
-                            .font(.system(size: 12, weight: .medium).monospacedDigit())
+                            .font(.system(size: 13, weight: .medium).monospacedDigit())
                             .foregroundStyle(isProblem ? Zone.alarm : Zone.ink(scheme))
                             .lineLimit(1)
                             .truncationMode(.middle)
@@ -196,8 +196,8 @@ private struct MainPage: View {
                             .foregroundStyle(Zone.muted(scheme))
                             .rotationEffect(.degrees(navigation.detailsOpen ? 180 : 0))
                     }
-                    .padding(.horizontal, 7)
-                    .frame(height: 24)
+                    .padding(.horizontal, 8)
+                    .frame(height: 28)
                     .contentShape(Rectangle())
                 }
             }
@@ -210,9 +210,9 @@ private struct MainPage: View {
                 model.showFloating()
             }
         }
-        .padding(.leading, 16)
-        .padding(.trailing, 10)
-        .padding(.vertical, 10)
+        .padding(.leading, 18)
+        .padding(.trailing, 12)
+        .padding(.vertical, 14)
         .background(alignment: .bottom) {
             // The voice arriving: the wave wakes while something is being received.
             FlowingWave(color: Zone.accentGraphic(scheme), energy: model.isSyncing ? 1 : 0)
@@ -492,7 +492,7 @@ private struct MainPage: View {
     /// twelve when there is less above it, fewer on a small screen.
     private var visibleRows: Int {
         // The header, the search field, the kinds, the buttons and the space between them.
-        var above: CGFloat = 178 + SearchField.height
+        var above: CGFloat = 204 + SearchField.height
         if model.leadingClip != nil { above += 82 }
         if model.latestMeeting != nil { above += 74 }
         if !model.openNotes.isEmpty { above += CGFloat(model.openNotes.count) * Self.rowHeight + 42 }
@@ -561,19 +561,19 @@ private struct MainPage: View {
                 } label: {
                     HStack(spacing: 4) {
                         Text(segment.title)
-                            .font(.system(size: 12, weight: .semibold))
+                            .font(.system(size: 12.5, weight: .semibold))
                         if let items = model.status?.items {
                             Text(Formats.number(segment.count(in: items)))
-                                .font(.system(size: 11, weight: .medium).monospacedDigit())
+                                .font(.system(size: 11.5, weight: .medium).monospacedDigit())
                                 .opacity(0.75)
                         }
                     }
                     .lineLimit(1)
                     .fixedSize()
                     .foregroundStyle(chosen ? Zone.onInk(scheme) : Zone.muted(scheme))
-                    .padding(.horizontal, 6)
+                    .padding(.horizontal, 8)
                     .frame(maxWidth: spread ? .infinity : nil)
-                    .frame(height: 24)
+                    .frame(height: 28)
                     .background(chosen ? Zone.ink(scheme) : .clear, in: Capsule())
                     .contentShape(Capsule())
                 }
@@ -603,8 +603,8 @@ private struct MainPage: View {
             ActionButton(symbol: "sparkles", title: "Agents") { navigation.page = .agents }
             ActionButton(symbol: "gearshape", title: "Settings") { navigation.page = .settings }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 5)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
     }
 }
 
@@ -638,13 +638,13 @@ private struct CompactRow: View {
                                 Text(MenuContent.line(item))
                             }
                         }
-                        .font(.system(size: 12.5))
+                        .font(.system(size: 13))
                         .foregroundStyle(Zone.ink(scheme))
                         .lineLimit(1)
                         .truncationMode(.tail)
                         Spacer(minLength: 6)
                         Text(copied ? "Copied" : (hovering ? "Copy" : Formats.when(item.created, now: model.now)))
-                            .font(.system(size: 10.5, weight: copied ? .semibold : .regular).monospacedDigit())
+                            .font(.system(size: 11.5, weight: copied ? .semibold : .regular).monospacedDigit())
                             .foregroundStyle(copied || hovering ? Zone.accentText(scheme) : Zone.muted(scheme))
                             .lineLimit(1)
                             .layoutPriority(1)
@@ -771,16 +771,16 @@ private struct ActionButton: View {
                             ProgressView().controlSize(.small)
                         } else {
                             Image(systemName: symbol)
-                                .font(.system(size: 15, weight: .regular))
+                                .font(.system(size: 16, weight: .regular))
                         }
                     }
-                    .frame(width: 30, height: 22)
+                    .frame(width: 32, height: 24)
                     Text(title)
-                        .font(.system(size: 11, weight: .medium))
+                        .font(.system(size: 12, weight: .medium))
                 }
                 .foregroundStyle(Zone.ink(scheme))
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 7)
+                .padding(.vertical, 8)
                 .contentShape(Rectangle())
             }
         }
@@ -873,8 +873,8 @@ struct PageHeader: View {
                 // Balances the Back button so the title sits in the middle.
                 Color.clear.frame(width: 48, height: 1)
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
             Hairline()
         }
     }
@@ -921,7 +921,7 @@ private struct SettingsPage: View {
     var body: some View {
         VStack(spacing: 0) {
             PageHeader(title: "Settings", navigation: navigation)
-            VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 18) {
                 section("iPhone") {
                     ForEach(model.status?.phones ?? [], id: \.id) { phone in
                         PhoneRow(model: model, phone: phone)
@@ -1042,7 +1042,8 @@ private struct SettingsPage: View {
                         .padding(.horizontal, 4)
                 }
             }
-            .padding(14)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 18)
             Hairline()
             HStack {
                 Text(model.versionLine)
@@ -1194,8 +1195,8 @@ private struct SettingsPage: View {
     }
 
     private func section<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Eyebrow(title).padding(.leading, 6)
+        VStack(alignment: .leading, spacing: 8) {
+            Eyebrow(title).padding(.leading, 8)
             VStack(spacing: 0) { content() }
                 .zoneCard(padding: 0, shadow: false)
         }
@@ -1209,12 +1210,12 @@ private struct SettingsPage: View {
                 .frame(width: 18, height: 18)
             VStack(alignment: .leading, spacing: 1) {
                 Text(title)
-                    .font(.system(size: 12.5, weight: .medium))
+                    .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(Zone.ink(scheme))
                     .fixedSize(horizontal: false, vertical: true)
                 if !detail.isEmpty {
                     Text(detail)
-                        .font(.system(size: 11))
+                        .font(.system(size: 12))
                         .foregroundStyle(Zone.muted(scheme))
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -1228,7 +1229,7 @@ private struct SettingsPage: View {
             Spacer(minLength: 6)
             trailing()
         }
-        .padding(.vertical, 8)
-        .padding(.horizontal, 10)
+        .padding(.vertical, 11)
+        .padding(.horizontal, 12)
     }
 }

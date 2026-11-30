@@ -13,7 +13,7 @@ struct SearchField: View {
     @Environment(\.colorScheme) private var scheme
 
     /// The room it takes, for the list under it to work out how many rows fit.
-    static let height: CGFloat = 44
+    static let height: CGFloat = 52
 
     var body: some View {
         let search = model.search
@@ -23,7 +23,7 @@ struct SearchField: View {
                 .foregroundStyle(Zone.quiet(scheme))
             TextField("Search everything you said", text: Binding(get: { search.query }, set: { search.update($0) }))
                 .textFieldStyle(.plain)
-                .font(.system(size: 13))
+                .font(.system(size: 13.5))
                 .foregroundStyle(Zone.ink(scheme))
                 .focused($focused)
             if search.phase == .searching {
@@ -47,8 +47,8 @@ struct SearchField: View {
                     .help("\(key.label) opens this window from any app")
             }
         }
-        .padding(.horizontal, 10)
-        .frame(height: 30)
+        .padding(.horizontal, 12)
+        .frame(height: 34)
         .background(Zone.field(scheme), in: RoundedRectangle(cornerRadius: Zone.keyRadius, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: Zone.keyRadius, style: .continuous).strokeBorder(Zone.rule(scheme), lineWidth: 1))
         .padding(.horizontal, 12)
@@ -67,7 +67,7 @@ struct SearchResults: View {
     let navigation: PopoverNavigation
     @Environment(\.colorScheme) private var scheme
 
-    private static let rowHeight: CGFloat = 30
+    private static let rowHeight: CGFloat = 36
     private static let visibleRows = 12
 
     var body: some View {
@@ -166,18 +166,18 @@ private struct SearchRow: View {
                             snippet
                         }
                     }
-                    .font(.system(size: 12.5))
+                    .font(.system(size: 13))
                     .lineLimit(1)
                     .truncationMode(.tail)
                     Spacer(minLength: 6)
                     Text(copied ? "Copied" : (hovering ? "Copy" : Formats.when(item.created, now: model.now)))
-                        .font(.system(size: 10.5, weight: copied ? .semibold : .regular).monospacedDigit())
+                        .font(.system(size: 11.5, weight: copied ? .semibold : .regular).monospacedDigit())
                         .foregroundStyle(copied || hovering ? Zone.accentText(scheme) : Zone.muted(scheme))
                         .lineLimit(1)
                         .layoutPriority(1)
                 }
                 .padding(.horizontal, 8)
-                .frame(height: 30)
+                .frame(height: 36)
                 .contentShape(Rectangle())
             }
         }

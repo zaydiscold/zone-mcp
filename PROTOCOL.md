@@ -119,6 +119,10 @@ Every object has `t`. Phone speaks first.
 4. Computer, for each: `{"t":"ack","seq":1,"stored":500}` after the batch is committed to disk.
 5. Phone: `{"t":"bye"}`. The computer finishes its stream and the session ends.
 
+A phone may send `{"t":"ping"}` at any time after welcome, and the computer answers `{"t":"pong"}`. When `n` is a string or a number it is echoed, so the phone can match the answer to the ping it sent. A session with no frame for 60 seconds still ends. A phone that keeps one session open sends a ping inside that minute so quiet does not look like the other side has gone.
+
+A phone has one session. Dialing again (waking, changing networks, Sync now) replaces the session already open from that phone: the earlier one ends, the new one is welcomed, and anything the earlier one had not acknowledged stays pending on the phone. Sending it again is harmless. A different phone is not affected. Three phones can stay connected at once, including while each of them is handing a new dial over the session it replaces. `busy` is only when other phones already hold every session.
+
 Rules:
 
 - The computer authorizes a session by the phone's iroh endpoint id (authenticated by the connection). With a valid unexpired unused `pair` secret it pins that endpoint id as a paired phone, atomically consuming the secret. Without `pair`, the endpoint id must already be pinned, else `refused not_paired`. A wrong or expired secret is `refused bad_secret`.

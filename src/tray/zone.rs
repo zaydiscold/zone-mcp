@@ -125,16 +125,15 @@ pub fn refresh(zone: &Zone, before: &Snapshot, depth: Depth, now: f64, login: &d
         ));
         return next;
     }
-    match zone.json::<Status>(&["status", "--json"]) {
-        Ok(status) => {
-            next.status = Some(status);
-            next.trouble = None;
-        }
-        Err(why) => {
-            next.status = None;
-            next.trouble = Some(first_line(&why));
-            return next;
-        }
+    let folded = super::model::absorb_status(before, zone.json::<Status>(&["status", "--json"]), now);
+    next.status = folded.status;
+    next.trouble = folded.trouble;
+    next.status_misses = folded.misses;
+    next.fetched_at = folded.fetched_at;
+    // A blip keeps the lists from last time. Asking again would be the same questions
+    // against a zone that just failed to answer.
+    if next.status.is_none() || folded.misses > 0 {
+        return next;
     }
     // The first time, and whenever the library or the running zone is another than before.
     let changed = |a: &Snapshot, b: &Snapshot| {
@@ -168,10 +167,6 @@ pub fn refresh(zone: &Zone, before: &Snapshot, depth: Depth, now: f64, login: &d
     next.clipboard = zone.json::<ClipboardSetting>(&["clipboard", "status", "--json"]).ok();
     next.apps = zone.json::<Clients>(&["mcp", "status", "--json"]).ok().map(|clients| clients.clients);
     next
-}
-
-fn first_line(text: &str) -> String {
-    text.lines().next().unwrap_or("").trim().to_string()
 }
 
 #[cfg(test)]

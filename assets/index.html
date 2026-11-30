@@ -44,7 +44,7 @@
   --sans: -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", system-ui, Ubuntu, Cantarell, "Noto Sans", "Helvetica Neue", Arial, sans-serif;
   --mono: ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
   --settle: cubic-bezier(0.22, 1, 0.36, 1);
-  --bar: 56px;
+  --bar: 64px;
 }
 :root[data-accent="ice"] { --ad: #8ee8ff; --atd: #8ee8ff; --al: #007d9d; --atl: #0a6b84; }
 :root[data-accent="ember"] { --ad: #ff9a6b; --atd: #ff9a6b; --al: #d14200; --atl: #a6461e; }
@@ -112,19 +112,19 @@ svg.i { width: 15px; height: 15px; flex: none; }
 header.top { position: sticky; top: 0; z-index: 20; background: var(--paper); border-bottom: 1px solid var(--rule); }
 .bar { display: flex; align-items: center; gap: 14px; min-height: var(--bar); max-width: 1480px; margin: 0 auto; padding: 0 24px; }
 .tabs { display: flex; align-items: center; gap: 2px; margin-left: 10px; }
-.tab { display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 11px; border-radius: 8px; color: var(--muted); font-size: 13.5px; font-weight: 550; text-decoration: none; white-space: nowrap; }
+.tab { display: inline-flex; align-items: center; gap: 7px; height: 36px; padding: 0 13px; border-radius: 9px; color: var(--muted); font-size: 14px; font-weight: 550; text-decoration: none; white-space: nowrap; }
 .tab:hover { background: var(--hover); color: var(--ink); }
 .tab[aria-current="page"] { background: var(--press); color: var(--ink); }
 .tab .n { font-size: 12.5px; font-weight: 500; color: var(--quiet); }
 .search { position: relative; display: block; flex: 1 1 200px; max-width: 360px; margin-left: auto; }
 .search svg { position: absolute; left: 11px; top: 50%; margin-top: -7.5px; color: var(--quiet); pointer-events: none; }
-.search input { width: 100%; height: 34px; padding: 0 32px 0 33px; border-radius: 9px; background: var(--field); border: 0; box-shadow: inset 0 0 0 1px var(--rule); font-size: 13.5px; -webkit-appearance: none; appearance: none; }
+.search input { width: 100%; height: 38px; padding: 0 34px 0 36px; border-radius: 10px; background: var(--field); border: 0; box-shadow: inset 0 0 0 1px var(--rule); font-size: 14px; -webkit-appearance: none; appearance: none; }
 .search input::placeholder { color: var(--quiet); opacity: 1; }
 .search input:focus-visible { outline: none; box-shadow: inset 0 0 0 1px var(--accent), 0 0 0 3px var(--accent-wash); }
 .search input::-webkit-search-cancel-button { -webkit-appearance: none; }
 .search kbd { position: absolute; right: 8px; top: 50%; margin-top: -10px; }
 .search input:focus ~ kbd, .search input:not(:placeholder-shown) ~ kbd { display: none; }
-.device { display: inline-flex; align-items: center; gap: 8px; height: 34px; padding: 0 10px; border-radius: 9px; color: var(--muted); font-size: 13px; white-space: nowrap; }
+.device { display: inline-flex; align-items: center; gap: 8px; height: 38px; padding: 0 12px; border-radius: 10px; color: var(--muted); font-size: 13.5px; white-space: nowrap; }
 .device:hover, .device[aria-expanded="true"] { background: var(--hover); }
 .device b { color: var(--ink); font-weight: 600; }
 .device svg { color: var(--quiet); }
@@ -170,16 +170,16 @@ main { max-width: 1480px; margin: 0 auto; padding: 0 24px 96px; }
 .fig.chart { flex: 1 1 220px; display: flex; flex-direction: column; min-width: 160px; }
 .fig.chart svg { flex: 1 1 auto; width: 100%; height: 44px; margin-top: 4px; }
 /* Three columns on the paper, each a sans semibold header over a rule, then its list. */
-.home { display: grid; grid-template-columns: minmax(0, 1.14fr) minmax(0, 1fr) minmax(0, 0.9fr); gap: 0 48px; height: calc(100vh - var(--bar) - 112px); min-height: 380px; padding-top: 14px; }
+.home { display: grid; grid-template-columns: minmax(0, 1.14fr) minmax(0, 1fr) minmax(0, 0.9fr); gap: 0 56px; height: calc(100vh - var(--bar) - 120px); min-height: 420px; padding-top: 18px; }
 .panel { display: flex; flex-direction: column; min-height: 0; }
-.panel > header { display: flex; align-items: center; gap: 10px; min-height: 48px; padding: 2px 0 6px; border-bottom: 1px solid var(--rule); }
+.panel > header { display: flex; align-items: center; gap: 12px; min-height: 52px; padding: 6px 0 10px; border-bottom: 1px solid var(--rule); }
 .panel > header h2 { margin: 0; display: flex; align-items: center; gap: 8px; font-size: 17px; font-weight: 650; line-height: 1.25; }
 .panel > header h2 svg { display: none; }
 .panel > header h2 a { color: var(--ink); text-decoration: none; }
 .panel > header h2 a:hover { text-decoration: underline; text-underline-offset: 3px; }
 .panel > header .n { color: var(--quiet); font-size: 13px; }
 .panel > header .sp { margin-left: auto; display: flex; align-items: center; gap: 6px; }
-.panel .scroll { flex: 1 1 auto; overflow-y: auto; padding: 0 0 6px; scrollbar-width: thin; }
+.panel .scroll { flex: 1 1 auto; overflow-y: auto; padding: 4px 0 10px; scrollbar-width: thin; scrollbar-color: var(--rule-strong) transparent; }
 .panel .sub { margin: 0; padding: 14px 0 2px; font-size: 12px; font-weight: 550; color: var(--quiet); display: flex; align-items: center; gap: 7px; }
 .panel .sub svg { display: none; }
 .kc-note { --kc: var(--k-note); } .kc-meeting { --kc: var(--k-meeting); } .kc-clip { --kc: var(--k-clip); } .kc-dictation { --kc: var(--k-dictation); }
@@ -193,11 +193,11 @@ main { max-width: 1480px; margin: 0 auto; padding: 0 24px 96px; }
 
 /* One item, the same in every list: on the paper, a hairline from the next. The kind shows in
    the quiet icon and in words, never in a color. */
-.row { position: relative; display: grid; grid-template-columns: 22px minmax(0, 1fr); gap: 0 10px; padding: 11px 6px 11px 2px; --kc: var(--k-dictation); }
+.row { position: relative; display: grid; grid-template-columns: 22px minmax(0, 1fr); gap: 0 12px; padding: 14px 8px 14px 4px; --kc: var(--k-dictation); }
 .row + .row { box-shadow: 0 -1px 0 var(--rule); }
 .row:hover { background: var(--hover); }
-.row.cur { background: var(--hover); box-shadow: inset 2px 0 0 var(--ink); }
-.row + .row.cur { box-shadow: 0 -1px 0 var(--rule), inset 2px 0 0 var(--ink); }
+.row.cur { background: var(--press); }
+.row + .row.cur { box-shadow: 0 -1px 0 var(--rule); }
 .row.sel { background: var(--accent-wash); }
 .row .lead { padding-top: 1px; display: flex; justify-content: center; color: var(--kc); }
 .row .lead svg { margin-top: 3px; }
@@ -215,7 +215,7 @@ main { max-width: 1480px; margin: 0 auto; padding: 0 24px 96px; }
 .row.k-clip .text { font-family: var(--mono); font-size: 12.5px; }
 .row.done .text, .row.done h3 { color: var(--quiet); }
 .row.k-note.done .text { text-decoration: line-through; text-decoration-color: var(--faint); }
-.meta { display: flex; flex-wrap: wrap; align-items: center; gap: 0 0; margin-top: 3px; color: var(--quiet); font-size: 12px; min-height: 20px; }
+.meta { display: flex; flex-wrap: wrap; align-items: center; gap: 0 0; margin-top: 5px; color: var(--quiet); font-size: 12.5px; min-height: 22px; }
 .meta > span { white-space: nowrap; }
 .meta > span + span::before { content: "\00b7"; display: inline-block; width: 13px; text-align: center; color: var(--faint); }
 .meta .kind { color: var(--muted); font-weight: 600; }
@@ -245,12 +245,12 @@ mark { background: var(--accent-wash); color: inherit; border-radius: 2px; paddi
 .group { margin-bottom: 22px; }
 .eyebrow { margin: 0 0 6px; font-size: 12px; font-weight: 550; color: var(--quiet); }
 .choices { display: flex; flex-direction: column; gap: 1px; margin: 0 -8px; }
-.choice { display: flex; align-items: center; gap: 9px; min-height: 30px; padding: 4px 8px; border-radius: 8px; color: var(--muted); font-size: 13.5px; }
+.choice { display: flex; align-items: center; gap: 10px; min-height: 36px; padding: 6px 10px; border-radius: 8px; color: var(--muted); font-size: 14px; }
 .choice svg { color: var(--kc, var(--quiet)); }
 .choice span.l { flex: 1 1 auto; }
 .choice:hover { background: var(--hover); color: var(--ink); }
 .choice .n { font-size: 12.5px; font-weight: 500; color: var(--quiet); }
-.choice[aria-pressed="true"] { background: var(--press); color: var(--ink); font-weight: 600; box-shadow: inset 2px 0 0 var(--ink); }
+.choice[aria-pressed="true"] { background: var(--press); color: var(--ink); font-weight: 600; }
 .explain { margin: 8px 0 0; padding: 0; list-style: none; font-size: 12px; color: var(--quiet); }
 .explain li { margin: 0 0 5px; }
 .explain b { color: var(--muted); font-weight: 600; }
@@ -1472,7 +1472,7 @@ pre.preview { margin: 0; height: 240px; overflow: auto; padding: 12px 14px; bord
 
     const bk = set.backup, bstate = bk.state || {};
     const backup = h("section", { class: "box" }, h("h2", null, "Backup folder"), h("p", null, "A Zone backup in iCloud Drive, OneDrive or Dropbox that zone reads whenever it changes. It needs nothing from the phone but the backup."),
-      h("div", { class: "line" }, h("div", { class: "l" }, bk.folder ? h("span", { class: "path" }, bk.folder) : "Not set", h("small", null, !bk.folder ? "" : bstate.state === "waiting" ? bstate.message : bstate.state === "error" ? "It cannot be read. Run zone doctor in a terminal." : "Last read " + ago(bk.last_read_age_s) + ".")), null),
+      h("div", { class: "line" }, h("div", { class: "l" }, bk.folder ? h("span", { class: "path" }, bk.folder) : "Not set", h("small", null, !bk.folder ? "" : bstate.state === "waiting" ? bstate.message : bstate.state === "error" ? "It cannot be read. Run zone doctor in a terminal." : (bstate.last_read_age_s != null ? "Checked " + ago(bstate.last_read_age_s) + ". " : "") + (bk.last_read_age_s != null ? "The phone's newest backup is from " + ago(bk.last_read_age_s) + "." : "No backup from the phone yet."))), null),
       h("div", { class: "cmd" }, h("code", null, bk.folder ? "zone backup-folder --clear" : "zone backup-folder <path>"), h("small", null, bk.folder ? "stops watching" : "starts watching")));
 
     const access = set.agents;
@@ -1648,7 +1648,7 @@ pre.preview { margin: 0; height: 240px; overflow: auto; padding: 12px 14px; bord
   }
 
   refreshStatus(true).then(route).then(tellOfUpdate);
-  setInterval(refreshStatus, 5000);
+  setInterval(() => { if (!document.hidden) refreshStatus(); }, 5000);
   setInterval(tellOfUpdate, 6 * 3600 * 1000);
   // A page nobody is looking at is not given its timers (a tab in the background, Zone for
   // Mac's History window while it is closed). When it is looked at again it asks at once, so

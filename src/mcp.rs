@@ -140,12 +140,26 @@ impl ServerHandler for ZoneServer {
             loop {
                 tokio::time::sleep(WATCH_EVERY).await;
                 let Ok(on) = db.lock().map(|db| agents::enabled(&db)) else { return };
-                if told_on.swap(on, Ordering::SeqCst) != on
-                    && (peer.notify_tool_list_changed().await.is_err()
-                        || peer.notify_prompt_list_changed().await.is_err()
-                        || peer.notify_resource_list_changed().await.is_err())
-                {
-                    // The client has gone.
+                if told_on.load(Ordering::SeqCst) == on {
+                    continue;
+                }
+                // Tell the client first. Remembering the new position before it has heard
+                // it means a failed notification is never retried, and the client keeps
+                // the old tool list until it is restarted.
+                let mut reached = false;
+                for attempt in 0..3 {
+                    if attempt > 0 {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                    if peer.notify_tool_list_changed().await.is_ok()
+                        && peer.notify_prompt_list_changed().await.is_ok()
+                        && peer.notify_resource_list_changed().await.is_ok()
+                    {
+                        reached = true;
+                        break;
+                    }
+                }
+                if !remember_switch(&told_on, on, reached) {
                     return;
                 }
             }
@@ -274,6 +288,19 @@ impl ServerHandler for ZoneServer {
     }
 }
 
+/// Remembers `now` only after the client was told. Returns false when it was not told,
+/// which is the client having gone: the watcher stops.
+fn remember_switch(told: &AtomicBool, now: bool, reached: bool) -> bool {
+    if told.load(Ordering::SeqCst) == now {
+        return true;
+    }
+    if !reached {
+        return false;
+    }
+    told.store(now, Ordering::SeqCst);
+    true
+}
+
 /// Serves until the client closes stdin.
 pub async fn serve(access: Access) -> Result<()> {
     let db = Db::open_default()?;
@@ -281,4 +308,19 @@ pub async fn serve(access: Access) -> Result<()> {
     let running = server.serve(stdio()).await.map_err(|e| anyhow!("the MCP client did not complete the handshake: {e}"))?;
     running.waiting().await.map_err(|e| anyhow!("the MCP server stopped unexpectedly: {e}"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missed_notification_is_tried_again() {
+        let told = AtomicBool::new(true);
+        assert!(!remember_switch(&told, false, false));
+        assert!(told.load(Ordering::SeqCst), "the switch stays where the client last heard it");
+        assert!(remember_switch(&told, false, true));
+        assert!(!told.load(Ordering::SeqCst));
+        assert!(remember_switch(&told, false, false), "nothing to say when the client already has this position");
+    }
 }

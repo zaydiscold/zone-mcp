@@ -22,6 +22,8 @@ use crate::{events, info, paths, warn};
 const SETTING_POLL: Duration = Duration::from_secs(5);
 /// How often the daemon refreshes what it says about itself in `daemon.json`.
 const INFO_POLL: Duration = Duration::from_secs(5);
+/// How long the relay must be gone before the log and the feed say so.
+const RELAY_GRACE: Duration = Duration::from_secs(60);
 /// How often a running zone looks at its own program file, to see whether an update replaced
 /// it. `ZONE_SELF_CHECK_SECONDS` shortens it for tests.
 const SELF_POLL: Duration = Duration::from_secs(10);
@@ -327,7 +329,9 @@ impl StopSignals {
 
 /// Keeps `daemon.json` describing how this computer can be reached right now.
 async fn keep_info_fresh(endpoint: Endpoint, info: Arc<Mutex<DaemonInfo>>, dir: PathBuf, db: Arc<Mutex<Db>>) {
-    let mut was_connected = false;
+    // What the log and the feed last said: None before anything was said, then connected or not.
+    let mut said: Option<bool> = None;
+    let mut lost_since: Option<std::time::Instant> = None;
     let mut polls = 0u32;
     loop {
         let addr = endpoint.addr();
@@ -335,24 +339,35 @@ async fn keep_info_fresh(endpoint: Endpoint, info: Arc<Mutex<DaemonInfo>>, dir: 
         let relay_connected = endpoint.home_relay_status().get().iter().any(|status| status.is_connected());
         let direct_addrs: Vec<String> = addr.ip_addrs().map(|a| a.to_string()).collect();
         let bound: Vec<String> = endpoint.bound_sockets().iter().map(|s| s.to_string()).collect();
-        if relay_connected != was_connected {
-            match (&relay_url, relay_connected) {
-                (Some(url), true) => info!("link: reachable through the relay {url}"),
-                (_, false) => warn!("link: no relay connection. Phones on other networks cannot reach this computer until it returns."),
-                (None, true) => {}
+        // The relay connection blinks: on a laptop going in and out of sleep it dropped and came
+        // back every minute or so, and each blink was two lines in the log and two events in a
+        // feed that keeps 2000, so a few nights of it pushed out every sync worth reading. A loss
+        // is said once it has lasted RELAY_GRACE, and a return only after a loss was said.
+        // daemon.json below still says the truth every poll.
+        lost_since = if relay_connected { None } else { lost_since.or_else(|| Some(std::time::Instant::now())) };
+        let say = match (relay_connected, said) {
+            (true, Some(true)) => None,
+            (true, _) => relay_url.as_ref().map(|_| true),
+            (false, Some(false)) => None,
+            (false, _) => lost_since.filter(|since| since.elapsed() >= RELAY_GRACE).map(|_| false),
+        };
+        if let Some(connected) = say {
+            match connected {
+                true => info!("link: reachable through the relay {}", relay_url.as_deref().unwrap_or_default()),
+                false => warn!("link: no relay connection. Phones on other networks cannot reach this computer until it returns."),
             }
             // In the feed too. Off the async threads: the library may be busy with an import.
             let (db, url) = (db.clone(), relay_url.clone());
             let _ = tokio::task::spawn_blocking(move || {
                 if let Ok(db) = db.lock() {
-                    match relay_connected {
+                    match connected {
                         true => events::record(&db, "relay_connected", json!({ "relay_url": url })),
                         false => events::record(&db, "relay_lost", json!({})),
                     }
                 }
             })
             .await;
-            was_connected = relay_connected;
+            said = Some(connected);
         }
         if let Ok(mut current) = info.lock() {
             let changed = current.relay_url != relay_url

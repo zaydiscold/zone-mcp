@@ -116,7 +116,7 @@ final class MenuTests: XCTestCase {
             daemon: .init(running: true, relayConnected: true),
             lastSync: .init(link: .init(time: nil, age: 130))
         )
-        XCTAssertEqual(MenuContent.syncLine(status), "Demo iPhone, synced 2 min ago")
+        XCTAssertEqual(MenuContent.syncLine(status), "Demo iPhone, synced 2 min ago · 2 phones")
         XCTAssertEqual(MenuContent.syncDetails(status, today: 12), [
             "Work iPhone: synced 1 hr ago, 10 items, through Zone's relay",
             "Demo iPhone: synced 2 min ago, 184 items, straight over this network",
@@ -125,7 +125,7 @@ final class MenuTests: XCTestCase {
 
         // A backup read after the last sync is the news.
         status.lastSync.backupFolder = .init(time: nil, age: 30)
-        XCTAssertEqual(MenuContent.syncLine(status), "Backup folder read 30 sec ago")
+        XCTAssertEqual(MenuContent.syncLine(status), "Phone backup from 30 sec ago")
 
         // One phone: it is in the line, so the details do not name its sync again.
         let one = StatusReport(phones: [.init(name: "Demo iPhone", endpointID: "b", lastSyncAge: 5, itemsReceived: 1, lastPath: "direct")], items: .init(total: 1), daemon: .init(running: true, relayConnected: false))

@@ -258,6 +258,34 @@ pub struct Snapshot {
     pub zone_version: Option<String>,
     /// What the tray is in the middle of, when that takes a while: "Updating zone".
     pub working: Option<String>,
+    /// Failed `zone status` asks in a row. One is kept quiet; the next is shown.
+    pub status_misses: u8,
+}
+
+/// What one answer from `zone status` does to the picture the tray already has.
+pub struct StatusFold {
+    pub status: Option<Status>,
+    pub trouble: Option<String>,
+    pub misses: u8,
+    pub fetched_at: f64,
+}
+
+/// Applies one answer from `zone status`. A single failure keeps the last answer and the
+/// moment it was fetched, so ages stay honest and the menu does not flash blank. The next
+/// failure, or a failure when nothing has been read yet, is what the menu shows.
+pub fn absorb_status(before: &Snapshot, result: Result<Status, String>, now: f64) -> StatusFold {
+    match result {
+        Ok(status) => StatusFold { status: Some(status), trouble: None, misses: 0, fetched_at: now },
+        Err(why) => {
+            let misses = before.status_misses.saturating_add(1);
+            let line = why.lines().next().unwrap_or("").trim().to_string();
+            if before.status.is_some() && misses <= 1 {
+                StatusFold { status: before.status.clone(), trouble: None, misses, fetched_at: before.fetched_at }
+            } else {
+                StatusFold { status: None, trouble: Some(line), misses, fetched_at: now }
+            }
+        }
+    }
 }
 
 impl Snapshot {
@@ -323,8 +351,8 @@ fn newest_sync(snapshot: &Snapshot, status: &Status, now: f64) -> Option<(String
     );
     offer(
         status.last_sync.backup_folder.as_ref().and_then(|s| s.age_s),
-        &|ago| format!("Backup folder read {ago}"),
-        &|ago| format!("backup folder read {ago}"),
+        &|ago| format!("Phone backup from {ago}"),
+        &|ago| format!("phone backup from {ago}"),
     );
     // zone can know of a sync without naming the phone (an older zone).
     offer(
@@ -353,6 +381,17 @@ pub fn status_line(snapshot: &Snapshot, now: f64) -> String {
         return "Receiving".to_string();
     }
     if let Some((named, _)) = newest_sync(snapshot, status, now) {
+        // The line names the phone that synced last. When others are paired too, say so.
+        if status.phones.len() > 1
+            && let Some(phone) = status.phones.iter().filter(|phone| phone.last_sync_age_s.is_some()).min_by(|a, b| {
+                a.last_sync_age_s.partial_cmp(&b.last_sync_age_s).unwrap_or(std::cmp::Ordering::Equal)
+            })
+        {
+            let name = if phone.name.is_empty() { "iPhone" } else { phone.name.as_str() };
+            if named.starts_with(&format!("{name}, synced")) {
+                return format!("{named} · {} phones", status.phones.len());
+            }
+        }
         return named;
     }
     match status.phones.as_slice() {
@@ -516,7 +555,9 @@ pub const LATEST_ROWS: usize = 6;
 /// voice notes, the clip and the meeting are taken out.
 pub const LATEST_ASKED: usize = 24;
 /// How wide a line of someone's words may be in the menu.
-const ROW_CHARS: usize = 58;
+/// How much of a sentence a menu row keeps. Windows draws the rest of the row beside it,
+/// so this is the words, not the whole menu.
+const ROW_CHARS: usize = 72;
 
 /// True when `item` is the recording behind one of `notes`: a dictation whose source is
 /// `note`, with a note saved while it was recorded or in the two minutes after. The same
@@ -1166,7 +1207,26 @@ mod tests {
             zone_version: Some("0.1.4".into()),
             trouble: None,
             working: None,
+            status_misses: 0,
         }
+    }
+
+    #[test]
+    fn one_failed_ask_keeps_the_last_answer_and_the_next_does_not() {
+        let before = snapshot();
+        let blip = absorb_status(&before, Err("the library is busy\ntry again".into()), 2000.0);
+        assert!(blip.status.is_some());
+        assert_eq!((blip.misses, blip.fetched_at, blip.trouble), (1, before.fetched_at, None));
+        let mut held = before.clone();
+        held.status_misses = blip.misses;
+        let down = absorb_status(&held, Err("the library is busy".into()), 2000.0);
+        assert!(down.status.is_none());
+        assert_eq!((down.trouble.as_deref(), down.fetched_at), (Some("the library is busy"), 2000.0));
+        let back = absorb_status(&held, Ok(before.status.clone().unwrap()), 2000.0);
+        assert_eq!((back.misses, back.status.is_some(), back.fetched_at), (0, true, 2000.0));
+        let empty = Snapshot::default();
+        let first = absorb_status(&empty, Err("zone status did not work".into()), 3.0);
+        assert!(first.status.is_none() && first.misses == 1);
     }
 
     #[test]
@@ -1199,6 +1259,14 @@ mod tests {
     fn the_line_says_who_synced_and_when_and_counts_on_between_askings() {
         let mut s = snapshot();
         assert_eq!(status_line(&s, 1000.0), "Demo iPhone, synced 2 min ago");
+        s.status.as_mut().unwrap().phones.push(Phone {
+            name: "Work iPhone".into(),
+            last_sync_age_s: Some(4000.0),
+            items_received: 10,
+            last_path: Some("relay".into()),
+        });
+        assert_eq!(status_line(&s, 1000.0), "Demo iPhone, synced 2 min ago · 2 phones");
+        s.status.as_mut().unwrap().phones.pop();
         assert_eq!(tooltip(&s, 1000.0), "Zone: synced 2 min ago");
         // Four minutes after zone was asked, with nothing asked since.
         assert_eq!(tooltip(&s, 1240.0), "Zone: synced 6 min ago");

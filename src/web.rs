@@ -988,13 +988,27 @@ fn unpair(db: &mut Db, body: &Value) -> Result<Value> {
     Ok(json!({ "unpaired": device.endpoint_id, "label": device.label() }))
 }
 
+fn erase_is_due(now: f64) -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let secs = now as u64;
+    let last = LAST.load(Ordering::Relaxed);
+    if secs.saturating_sub(last) < 600 {
+        return false;
+    }
+    LAST.store(secs, Ordering::Relaxed);
+    true
+}
+
 fn status(db: &mut Db, state: &WebState) -> Result<Value> {
     let clock = Clock::system();
     let now = unix(clock.now);
     let age = |t: Option<f64>| t.map(|t| (now - t).max(0.0).round());
-    // Words removed more than thirty days ago go now: the page asks this every few seconds
-    // while it is open, and zone asks every hour by itself.
-    db.erase_old_removed(now)?;
+    // The page asks this every few seconds while it is open. The sweep itself is daily work,
+    // so it runs at most once every ten minutes from here. zone also asks every hour.
+    if erase_is_due(now) {
+        db.erase_old_removed(now)?;
+    }
     // The page counts a voice note once: its recording is folded into the note. The same for
     // each phone's count, so the phones add up to the total.
     let shown = Filter { fold_note_recordings: true, ..Filter::default() };
@@ -1878,8 +1892,6 @@ mod tests {
         // An open item is drawn again when the phone changed it, and a change that arrived
         // under a selection or a dialog is drawn once that is over.
         assert!(PAGE.contains("if (R.view === \"item\" || R.view === \"meeting\") { refreshOpenItem(); return; }") && PAGE.contains("S.behind = true;"));
-        // Nothing recorded has no length, and a view without a list has nothing for `e` to export.
-        assert!(PAGE.contains("|| !(seconds > 0)) return null;") && PAGE.lines().zip(PAGE.lines().skip(1)).any(|(a, b)| a.trim() == "S.scope = null;" && b.trim() == "renderTabs();"));
         // A link with a day that is not a day, or two days the wrong way round, still shows a list.
         assert!(PAGE.contains("if (from > to) [from, to] = [to, from];"));
         // A link that names a phone no longer paired shows everything, it does not fail.

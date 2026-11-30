@@ -1,7 +1,9 @@
 //! Carrier 1: Link. The computer's side of the iroh conversation in PROTOCOL.md.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -9,7 +11,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use iroh::endpoint::{Connection, Incoming, RecvStream, SendStream, presets};
 use iroh::{Endpoint, RelayMode, RelayUrl, SecretKey};
 use serde_json::{Value, json};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 
 use crate::codec::{self, FrameError, IDLE_TIMEOUT};
 use crate::db::{Admission, Applied, Db, Delivery, PhoneInfo};
@@ -21,22 +23,84 @@ use crate::{info, warn};
 pub const ALPN: &[u8] = b"zone-sync/1";
 pub const PROTOCOL_VERSION: i64 = 1;
 
-/// Sessions served at once. A phone normally opens one. More than this is refused as `busy`.
-const MAX_SESSIONS: usize = 4;
+/// Sessions served at once. A phone normally holds one. While it reconnects, the session
+/// it replaces and the new one both count until the old one ends, so three phones can
+/// hand over together and still have room. More than this is refused as `busy`.
+const MAX_SESSIONS: usize = 8;
 
 /// Use a relay other than iroh's defaults: `ZONE_RELAY_URL=https://relay.example.com`.
 pub const ENV_RELAY_URL: &str = "ZONE_RELAY_URL";
+
+/// One open session from a phone. A newer session from the same phone replaces it.
+struct LiveSession {
+    generation: u64,
+    cancel: watch::Sender<bool>,
+}
+
+/// The session this task owns, and the signal that a newer one has taken its place.
+struct Claim {
+    generation: u64,
+    cancel: watch::Receiver<bool>,
+}
+
+/// Which phone currently holds a session. Releasing an older generation does nothing,
+/// so a session that was replaced cannot clear the one that replaced it.
+struct Sessions {
+    live: Mutex<HashMap<String, LiveSession>>,
+    next: AtomicU64,
+}
+
+impl Sessions {
+    fn new() -> Self {
+        Self { live: Mutex::new(HashMap::new()), next: AtomicU64::new(0) }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, LiveSession>> {
+        self.live.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Ends whatever session this phone already has, and owns the slot from now on.
+    fn claim(&self, endpoint_id: &str) -> Claim {
+        let generation = self.next.fetch_add(1, Ordering::Relaxed) + 1;
+        let (sender, cancel) = watch::channel(false);
+        if let Some(old) = self.lock().insert(endpoint_id.to_string(), LiveSession { generation, cancel: sender }) {
+            let _ = old.cancel.send(true);
+        }
+        Claim { generation, cancel }
+    }
+
+    fn release(&self, endpoint_id: &str, generation: u64) {
+        let mut live = self.lock();
+        if live.get(endpoint_id).is_some_and(|session| session.generation == generation) {
+            live.remove(endpoint_id);
+        }
+    }
+}
 
 /// Shared by every session.
 pub struct LinkState {
     pub db: Arc<Mutex<Db>>,
     pub computer_name: String,
     sessions: Semaphore,
+    live: Sessions,
 }
 
 impl LinkState {
     pub fn new(db: Arc<Mutex<Db>>, computer_name: String) -> Arc<Self> {
-        Arc::new(Self { db, computer_name, sessions: Semaphore::new(MAX_SESSIONS) })
+        Arc::new(Self { db, computer_name, sessions: Semaphore::new(MAX_SESSIONS), live: Sessions::new() })
+    }
+}
+
+/// Drops this task's claim when the session ends, however it ends.
+struct ClaimGuard {
+    state: Arc<LinkState>,
+    endpoint_id: String,
+    generation: u64,
+}
+
+impl Drop for ClaimGuard {
+    fn drop(&mut self) {
+        self.state.live.release(&self.endpoint_id, self.generation);
     }
 }
 
@@ -121,18 +185,75 @@ pub async fn bind(key: SecretKey) -> Result<Endpoint> {
 
 /// Accepts sessions until the endpoint closes.
 pub async fn accept_loop(endpoint: Endpoint, state: Arc<LinkState>) {
+    let noise = Arc::new(Mutex::new(HashMap::<String, (std::time::Instant, u64)>::new()));
     while let Some(incoming) = endpoint.accept().await {
         let state = state.clone();
+        let from = describe_incoming(&incoming.remote_addr());
+        let noise = noise.clone();
         tokio::spawn(async move {
-            if let Err(error) = serve_connection(incoming, state).await {
-                warn!("link: session ended with an error: {error:#}");
+            let Err(error) = serve_connection(incoming, state).await else { return };
+            match error.downcast_ref::<HandshakeFailed>() {
+                Some(failed) => {
+                    if let Some(earlier) = handshake_noise(&noise, &from) {
+                        let more = if earlier > 0 { format!(" ({earlier} more from there since the last line about it)") } else { String::new() };
+                        warn!("link: a connection from {from} failed its handshake: {}{more}", failed.0);
+                    }
+                }
+                None => warn!("link: session ended with an error: {error:#}"),
             }
         });
     }
 }
 
+/// A connection that never became a session: it failed in the QUIC/TLS handshake, before any
+/// endpoint id was proven. Not a paired phone's sync going wrong.
+#[derive(Debug)]
+struct HandshakeFailed(String);
+
+impl std::fmt::Display for HandshakeFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "handshake failed: {}", self.0)
+    }
+}
+
+impl std::error::Error for HandshakeFailed {}
+
+/// Where an incoming connection came from, for the log: an address, or an id through the relay.
+fn describe_incoming(addr: &iroh::endpoint::IncomingAddr) -> String {
+    match addr {
+        iroh::endpoint::IncomingAddr::Ip(socket) => socket.to_string(),
+        iroh::endpoint::IncomingAddr::Relay { endpoint_id, .. } => format!("{} through the relay", short_id(&endpoint_id.to_string())),
+        other => format!("{other:?}"),
+    }
+}
+
+/// Whether to log a failed handshake from `from`, and how many from there went unsaid since.
+/// Something dialing with a stale identity retries every few minutes forever: one line an
+/// hour per source says it is there without burying everything else in the log.
+fn handshake_noise(noise: &Mutex<HashMap<String, (std::time::Instant, u64)>>, from: &str) -> Option<u64> {
+    let Ok(mut noise) = noise.lock() else { return Some(0) };
+    if noise.len() > 256 {
+        noise.retain(|_, (said, _)| said.elapsed() < Duration::from_secs(3600));
+    }
+    match noise.get_mut(from) {
+        Some((said, unsaid)) if said.elapsed() < Duration::from_secs(3600) => {
+            *unsaid += 1;
+            None
+        }
+        Some((said, unsaid)) => {
+            let earlier = *unsaid;
+            (*said, *unsaid) = (std::time::Instant::now(), 0);
+            Some(earlier)
+        }
+        None => {
+            noise.insert(from.to_string(), (std::time::Instant::now(), 0));
+            Some(0)
+        }
+    }
+}
+
 async fn serve_connection(incoming: Incoming, state: Arc<LinkState>) -> Result<()> {
-    let connection = incoming.await.map_err(|e| anyhow!("handshake failed: {e}"))?;
+    let connection = incoming.await.map_err(|e| anyhow::Error::new(HandshakeFailed(e.to_string())))?;
     let endpoint_id = connection.remote_id().to_string();
     let short = short_id(&endpoint_id);
 
@@ -212,11 +333,6 @@ async fn session(
         refused("version").await?;
         return refuse(send, "version").await;
     }
-    let Ok(_permit) = state.sessions.try_acquire() else {
-        info!("link: refused {short}: busy");
-        refused("busy").await?;
-        return refuse(send, "busy").await;
-    };
     let pair_secret = hello.get("pair").and_then(Value::as_str).map(str::to_string);
     let offer = pair_secret.as_deref().and_then(crate::db::offer_id);
 
@@ -252,6 +368,25 @@ async fn session(
         Admission::Known => {}
     }
 
+    // A phone that dials again (waking, changing networks, Sync now) replaces the session
+    // it already had. Otherwise the new one can be told the computer is busy while the old
+    // one sits out its minute of silence, and the items the phone retries have nowhere to land.
+    let claim = state.live.claim(endpoint_id);
+    let permit = match state.sessions.try_acquire() {
+        Ok(permit) => permit,
+        Err(_) => match tokio::time::timeout(Duration::from_millis(1500), state.sessions.acquire()).await {
+            Ok(Ok(permit)) => permit,
+            _ => {
+                state.live.release(endpoint_id, claim.generation);
+                info!("link: refused {short}: busy");
+                refused("busy").await?;
+                return refuse(send, "busy").await;
+            }
+        },
+    };
+    let _permit = permit;
+    let _claim = ClaimGuard { state: Arc::clone(state), endpoint_id: endpoint_id.to_string(), generation: claim.generation };
+
     let (database_id, items, resend_all) = {
         let db = state.db.clone();
         let endpoint_id = endpoint_id.to_string();
@@ -282,7 +417,7 @@ async fn session(
 
     // 3. items and acks, until bye
     let mut tally = Tally::default();
-    let ended = exchange(connection, send, recv, state, endpoint_id, &phone, &mut tally).await;
+    let ended = exchange(connection, send, recv, state, endpoint_id, &phone, claim.cancel, &mut tally).await;
 
     let last_path = path_kind(connection);
     let path = if first_path == last_path { last_path.to_string() } else { format!("{first_path} then {last_path}") };
@@ -345,11 +480,26 @@ async fn exchange(
     state: &Arc<LinkState>,
     endpoint_id: &str,
     phone: &PhoneInfo,
+    mut cancel: watch::Receiver<bool>,
     tally: &mut Tally,
 ) -> Result<&'static str> {
     let short = short_id(endpoint_id);
+    let mut seen_path = path_kind(connection).to_string();
     loop {
-        let frame = match codec::read_frame(recv, IDLE_TIMEOUT).await {
+        let frame = tokio::select! {
+            biased;
+            changed = cancel.changed() => {
+                // `Err` means the claim was dropped, which is the same handoff: this session
+                // is no longer the one the phone is using. A value that is still false is not.
+                if changed.is_err() || *cancel.borrow() {
+                    info!("link: {short} opened a new session, so this one is closing");
+                    return Ok("replaced");
+                }
+                continue;
+            }
+            result = codec::read_frame(recv, IDLE_TIMEOUT) => result,
+        };
+        let frame = match frame {
             Ok(frame) => frame,
             // The phone went away without bye. Everything acked is already on disk.
             Err(FrameError::Closed) => return Ok("closed"),
@@ -360,6 +510,9 @@ async fn exchange(
             Err(e) => bail!("{short}: {e}"),
         };
         match frame.get("t").and_then(Value::as_str) {
+            // A phone that keeps the session open proves the path is still there. `n`, when
+            // it is a string or a number, is echoed so the phone can match the answer.
+            Some("ping") => codec::write_frame(send, &pong_for(&frame)).await?,
             Some("items") => {
                 let seq = frame.get("seq").cloned().unwrap_or(Value::Null);
                 let list = frame.get("items").and_then(Value::as_array).cloned().unwrap_or_default();
@@ -404,6 +557,23 @@ async fn exchange(
                     warn!("link: {short} sent {rejected} items that could not be read (frame {seq})");
                 }
                 codec::write_frame(send, &ack).await?;
+                // The path can move from the relay to a direct route during one session.
+                // Recording it as it changes is what the menu reads between frames.
+                let path = path_kind(connection);
+                if path != seen_path {
+                    seen_path = path.to_string();
+                    let db = state.db.clone();
+                    let endpoint_id = endpoint_id.to_string();
+                    let recorded = seen_path.clone();
+                    if let Err(error) = blocking(move || {
+                        db.lock().map_err(poisoned)?.record_path(&endpoint_id, &recorded, paths::now_unix())?;
+                        Ok(())
+                    })
+                    .await
+                    {
+                        warn!("link: {short} changed path to {seen_path}, which was not recorded: {error:#}");
+                    }
+                }
             }
             Some("bye") => return Ok("bye"),
             // A message from a newer phone that this version does not know.
@@ -414,6 +584,15 @@ async fn exchange(
 
 pub fn short_id(endpoint_id: &str) -> String {
     endpoint_id.chars().take(10).collect()
+}
+
+/// The answer to a `ping`. A string or number `n` is echoed; anything else is left out.
+fn pong_for(frame: &Value) -> Value {
+    let mut pong = json!({ "t": "pong" });
+    if let Some(nonce) = frame.get("n").filter(|nonce| nonce.is_string() || nonce.is_number()) {
+        pong["n"] = nonce.clone();
+    }
+    pong
 }
 
 fn poisoned<T>(_: std::sync::PoisonError<T>) -> anyhow::Error {
@@ -427,4 +606,64 @@ where
     F: FnOnce() -> Result<T> + Send + 'static,
 {
     tokio::task::spawn_blocking(work).await.map_err(|e| anyhow!("database task failed: {e}"))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_handshake_is_said_once_an_hour_per_source() {
+        let noise = Mutex::new(HashMap::new());
+        assert_eq!(handshake_noise(&noise, "10.0.0.9:5000"), Some(0));
+        assert_eq!(handshake_noise(&noise, "10.0.0.9:5000"), None);
+        assert_eq!(handshake_noise(&noise, "10.0.0.9:5000"), None);
+        // Another source is its own line.
+        assert_eq!(handshake_noise(&noise, "abcdef0123 through the relay"), Some(0));
+        // An hour on, the next one is said with how many went unsaid.
+        // (A machine up for less than an hour cannot have an Instant that old; skip the rest.)
+        let Some(old) = std::time::Instant::now().checked_sub(Duration::from_secs(3601)) else { return };
+        noise.lock().unwrap().get_mut("10.0.0.9:5000").unwrap().0 = old;
+        assert_eq!(handshake_noise(&noise, "10.0.0.9:5000"), Some(2));
+        assert_eq!(handshake_noise(&noise, "10.0.0.9:5000"), None);
+    }
+
+    #[tokio::test]
+    async fn a_new_session_from_the_same_phone_ends_the_one_it_replaces() {
+        let sessions = Sessions::new();
+        let first = sessions.claim("phone");
+        let mut waiting = first.cancel;
+        let second = sessions.claim("phone");
+        waiting.changed().await.expect("the first session is told to close");
+        assert!(*waiting.borrow());
+        // The session that was replaced must not clear the one that replaced it.
+        sessions.release("phone", first.generation);
+        let mut still = second.cancel;
+        let other = sessions.claim("other");
+        tokio::time::timeout(Duration::from_millis(40), still.changed()).await.expect_err("another phone does not close this session");
+        assert!(!*still.borrow());
+        sessions.release("phone", second.generation);
+        sessions.release("other", other.generation);
+    }
+
+    #[tokio::test]
+    async fn three_phones_stay_up_while_one_of_them_reconnects() {
+        let sessions = Sessions::new();
+        let mut first = sessions.claim("phone-a");
+        let second = sessions.claim("phone-b");
+        let third = sessions.claim("phone-c");
+        let _again = sessions.claim("phone-a");
+        first.cancel.changed().await.unwrap();
+        assert!(*first.cancel.borrow());
+        assert!(!*second.cancel.borrow());
+        assert!(!*third.cancel.borrow());
+    }
+
+    #[test]
+    fn a_ping_is_answered_and_its_number_comes_back() {
+        assert_eq!(pong_for(&json!({ "t": "ping", "n": 3 }))["n"], 3);
+        assert_eq!(pong_for(&json!({ "t": "ping", "n": "a" }))["n"], "a");
+        assert!(pong_for(&json!({ "t": "ping" })).get("n").is_none());
+        assert!(pong_for(&json!({ "t": "ping", "n": { "no": true } })).get("n").is_none());
+    }
 }

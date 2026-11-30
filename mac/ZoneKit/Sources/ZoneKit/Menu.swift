@@ -99,7 +99,7 @@ public enum MenuContent {
     }
 
     /// Which phone synced last and when, in one line: "Demo iPhone, synced 2 min ago".
-    /// A sync that came another way says so: "Backup folder read 5 min ago".
+    /// A sync that came another way says so: "Phone backup from 5 min ago".
     public static func syncLine(_ status: StatusReport) -> String {
         let phone = status.phones.filter { $0.lastSyncAge != nil }.min { ($0.lastSyncAge ?? 0) < ($1.lastSyncAge ?? 0) }
         var newest: (age: Double, text: String)?
@@ -109,10 +109,17 @@ public enum MenuContent {
         }
         offer(phone?.lastSyncAge) { "\(phone?.name ?? "iPhone"), synced \(Formats.ago($0))" }
         offer(status.lastSync.flash?.age) { "Synced by Flash \(Formats.ago($0))" }
-        offer(status.lastSync.backupFolder?.age) { "Backup folder read \(Formats.ago($0))" }
+        offer(status.lastSync.backupFolder?.age) { "Phone backup from \(Formats.ago($0))" }
         // zone can know of a sync without naming the phone (an older zone).
         offer(status.lastSync.link?.age) { "Synced \(Formats.ago($0))" }
-        if let newest { return newest.text }
+        if var newest {
+            // The line names the phone that synced last. When others are paired too, say so,
+            // so a second and a third phone are visible before the details are opened.
+            if status.phones.count > 1, let phone, let age = phone.lastSyncAge, abs(age - newest.age) < 1 {
+                newest.text += " · \(status.phones.count) phones"
+            }
+            return newest.text
+        }
         if let first = status.phones.first {
             return status.phones.count == 1 ? "\(first.name), waiting for its first sync" : "Waiting for the first sync"
         }

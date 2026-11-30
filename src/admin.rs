@@ -243,7 +243,8 @@ pub fn status(as_json: bool) -> Result<()> {
     }
     for (label, key) in [("Link", "last_sync_link"), ("Flash", "last_sync_flash"), ("Backup folder", "last_sync_backup")] {
         if let Some(t) = db.meta_f64(key)? {
-            println!("{label:13} last delivered {} ({})", clock.short(t), human_ago(now - t));
+            let what = if key == "last_sync_backup" { "phone backup from" } else { "last delivered" };
+            println!("{label:13} {what} {} ({})", clock.short(t), human_ago(now - t));
         }
     }
     let waiting = db.open_offers(now)?;

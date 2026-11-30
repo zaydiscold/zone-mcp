@@ -107,6 +107,13 @@ pub fn locate(path: &Path) -> Result<Vec<PathBuf>> {
     Ok(found)
 }
 
+/// Whether a read failed only because a signal interrupted it (EINTR), so asking again works.
+fn is_interrupted(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == std::io::ErrorKind::Interrupted))
+}
+
 /// iCloud Drive leaves a `.library.json.icloud` placeholder for a file it has not fetched.
 fn not_downloaded(package: &Path) -> bool {
     package.join(format!(".{MANIFEST}.icloud")).exists()
@@ -138,6 +145,13 @@ pub fn import_manifest(db: &mut Db, manifest: &Path, now: f64) -> Result<ImportR
 pub fn apply_parsed(db: &mut Db, manifest: &Path, parsed: &Parsed, now: f64) -> Result<ImportReport> {
     let delivery = Delivery { carrier: Carrier::Backup, device_id: None, received_at: now };
     let applied = db.apply_items(&parsed.items, &delivery)?;
+    // The backup's time is when the phone wrote it, not when this computer read it again.
+    // iCloud re-downloads an unchanged file now and then, and a re-read is not news: stamped
+    // with the read time, "backup 2 min ago" outranked "iPhone, synced 8 h ago" in the menu and
+    // hid that the phone had not been heard from. A time ahead of this clock counts as now.
+    if let Some(written) = parsed.written_at.filter(|t| t.is_finite()) {
+        db.meta_set("last_sync_backup", &written.min(now).to_string())?;
+    }
     Ok(ImportReport {
         manifest: manifest.to_path_buf(),
         notes: parsed.notes,
@@ -172,8 +186,21 @@ pub struct Scanned {
 /// must not hold the library lock.
 pub fn scan(folder: &Path, seen: &Seen) -> Result<Vec<Scanned>> {
     hold_for_tests();
+    // iCloud Drive interrupts a directory read while it is materializing the folder, and the
+    // call fails with EINTR. That is "ask again", not "cannot read": answered as an error, it
+    // was a warning every few minutes all night and a read that waited thirty seconds more.
+    let mut tries = 0;
+    let manifests = loop {
+        match locate(folder) {
+            Err(error) if is_interrupted(&error) && tries < 3 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            other => break other?,
+        }
+    };
     let mut out = Vec::new();
-    for manifest in locate(folder)? {
+    for manifest in manifests {
         let key = manifest.to_string_lossy().to_string();
         let Some(signature) = signature(&manifest) else { continue };
         if seen.get(&key) == Some(&signature) {
@@ -559,6 +586,29 @@ mod tests {
 
         let empty = by_id("33333333-0000-4000-8000-000000000002");
         assert_eq!((empty.text.as_str(), empty.duration_s), ("", Some(0.5)));
+    }
+
+    #[test]
+    fn an_interrupted_read_is_asked_again_and_a_denied_one_is_not() {
+        let eintr = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::Interrupted)).context("cannot read /x");
+        assert!(is_interrupted(&eintr));
+        let denied = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::PermissionDenied)).context("cannot read /x");
+        assert!(!is_interrupted(&denied));
+    }
+
+    #[test]
+    fn backup_time_is_when_the_phone_wrote_it_not_when_it_was_reread() {
+        let dir = tempfile::tempdir().unwrap();
+        let package = write_package(dir.path(), "Zone library.zonebackup", &fixture());
+        let written = 816317953.440582 + APPLE_EPOCH;
+        let mut db = Db::open_in_memory().unwrap();
+
+        import_path(&mut db, &package, written + 60.0).unwrap();
+        assert_eq!(db.meta_f64("last_sync_backup").unwrap(), Some(written));
+
+        // iCloud downloads the same file again an hour later: still the phone's time.
+        import_path(&mut db, &package, written + 3600.0).unwrap();
+        assert_eq!(db.meta_f64("last_sync_backup").unwrap(), Some(written));
     }
 
     #[test]
