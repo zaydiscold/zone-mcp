@@ -2419,7 +2419,7 @@ fn mcp_round_trip_over_stdio() {
     let tools = mcp.request("tools/list", json!({}));
     let tools = tools["result"]["tools"].as_array().unwrap().clone();
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["list_items", "search_items", "get_items", "library_stats", "sync_status", "mark_processed"]);
+    assert_eq!(names, ["list_items", "search_items", "get_items", "get_meeting", "library_stats", "sync_status", "mark_processed"]);
     for tool in &tools {
         let read_only = tool["name"] != "mark_processed";
         assert_eq!(tool["annotations"]["readOnlyHint"], read_only, "{}", tool["name"]);
@@ -2508,7 +2508,7 @@ fn mcp_round_trip_over_stdio() {
     let mut read_only = Mcp::start(&sandbox, &["--read-only"]);
     let tools = read_only.request("tools/list", json!({}));
     let names: Vec<String> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
-    assert_eq!(names, ["list_items", "search_items", "get_items", "library_stats", "sync_status"]);
+    assert_eq!(names, ["list_items", "search_items", "get_items", "get_meeting", "library_stats", "sync_status"]);
     assert!(read_only.tool_error("mark_processed", json!({ "ids": [meeting_id] })).contains("--read-only"));
     assert_eq!(read_only.tool("list_items", json!({ "unprocessed_only": true, "limit": 1 }))["total"], 43);
 }

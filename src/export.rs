@@ -103,6 +103,8 @@ fn kind_heading(kind: &str) -> String {
 pub struct Turn {
     pub speaker: Option<String>,
     pub start: Option<f64>,
+    /// When the turn's last line ended, where the phone sent line ends.
+    pub end: Option<f64>,
     pub text: String,
 }
 
@@ -111,7 +113,7 @@ pub struct Turn {
 pub fn turns(row: &Row) -> Vec<Turn> {
     let extra: Value = serde_json::from_str(&row.extra).unwrap_or(Value::Null);
     let mut turns: Vec<Turn> = Vec::new();
-    let mut push = |speaker: Option<String>, start: Option<f64>, text: &str| {
+    let mut push = |speaker: Option<String>, start: Option<f64>, end: Option<f64>, text: &str| {
         let text = text.trim();
         if text.is_empty() {
             return;
@@ -120,15 +122,21 @@ pub fn turns(row: &Row) -> Vec<Turn> {
             Some(last) if last.speaker == speaker && speaker.is_some() => {
                 last.text.push(' ');
                 last.text.push_str(text);
+                last.end = end.or(last.end);
             }
-            _ => turns.push(Turn { speaker, start, text: text.to_string() }),
+            _ => turns.push(Turn { speaker, start, end, text: text.to_string() }),
         }
     };
     match extra.get("segments").and_then(Value::as_array).filter(|segments| !segments.is_empty()) {
         Some(segments) => {
             for segment in segments {
                 let speaker = segment.get("speaker").and_then(Value::as_str).map(one_line).filter(|s| !s.is_empty());
-                push(speaker, segment.get("start").and_then(Value::as_f64), segment.get("text").and_then(Value::as_str).unwrap_or(""));
+                push(
+                    speaker,
+                    segment.get("start").and_then(Value::as_f64),
+                    segment.get("end").and_then(Value::as_f64),
+                    segment.get("text").and_then(Value::as_str).unwrap_or(""),
+                );
             }
         }
         None => {
@@ -136,8 +144,8 @@ pub fn turns(row: &Row) -> Vec<Turn> {
                 // A name before the colon: short, a few words at most. "So the plan is: we
                 // go on Friday" is somebody speaking, not somebody's name.
                 match line.split_once(": ").filter(|(name, _)| !name.is_empty() && name.chars().count() <= 40 && !name.contains(['.', ',', '?', '!']) && name.split_whitespace().count() <= 3) {
-                    Some((name, words)) => push(Some(name.to_string()), None, words),
-                    None => push(None, None, line),
+                    Some((name, words)) => push(Some(name.to_string()), None, None, words),
+                    None => push(None, None, None, line),
                 }
             }
         }
