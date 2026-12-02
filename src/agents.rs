@@ -18,7 +18,6 @@ use anyhow::Result;
 use serde_json::{Value, json};
 
 use crate::db::Db;
-use crate::events;
 use crate::paths;
 use crate::timeparse::Clock;
 
@@ -46,19 +45,25 @@ pub fn enabled(db: &Db) -> bool {
 }
 
 /// Turns agent access on or off. `by` says who did it (`cli`, `page`), for the feed. Returns
-/// whether anything changed: switching to what it already is records nothing.
-pub fn set_enabled(db: &Db, on: bool, by: &str) -> Result<bool> {
-    if read_enabled(db)? == on {
-        return Ok(false);
-    }
-    if on {
-        db.meta_delete(SETTING)?;
-    } else {
-        db.meta_set(SETTING, "off")?;
-    }
-    db.meta_set(CHANGED_AT, &paths::now_unix().to_string())?;
-    events::record(db, "agents_switched", json!({ "on": on, "by": by }));
-    Ok(true)
+/// whether anything changed: switching to what it already is records nothing. The setting, its
+/// timestamp and the feed event commit in one transaction.
+pub fn set_enabled(db: &mut Db, on: bool, by: &str) -> Result<bool> {
+    let changed = db.atomically(|db| -> Result<bool> {
+        if read_enabled(db)? == on {
+            return Ok(false);
+        }
+        let now = paths::now_unix();
+        if on {
+            db.meta_delete(SETTING)?;
+        } else {
+            db.meta_set(SETTING, "off")?;
+        }
+        db.meta_set(CHANGED_AT, &now.to_string())?;
+        let data = json!({ "on": on, "by": by }).to_string();
+        db.add_event(now, "agents_switched", &data)?;
+        Ok(true)
+    })??;
+    Ok(changed)
 }
 
 /// The setting as `zone agents status --json` prints it, and as the page's settings carry it.
@@ -89,13 +94,13 @@ pub enum Action {
 
 /// `zone agents on|off|status [--json]`
 pub fn run(action: Action, as_json: bool) -> Result<()> {
-    let db = Db::open_default()?;
+    let mut db = Db::open_default()?;
     match action {
         Action::On => {
-            set_enabled(&db, true, "cli")?;
+            set_enabled(&mut db, true, "cli")?;
         }
         Action::Off => {
-            set_enabled(&db, false, "cli")?;
+            set_enabled(&mut db, false, "cli")?;
         }
         Action::Status => {}
     }
@@ -123,20 +128,20 @@ mod tests {
 
     #[test]
     fn on_until_turned_off_and_each_switch_is_in_the_feed() {
-        let db = Db::open_in_memory().unwrap();
+        let mut db = Db::open_in_memory().unwrap();
         assert!(enabled(&db), "a library that never heard of the switch is on");
         assert_eq!(status_json(&db)["agents"], "on");
         assert_eq!(status_json(&db)["changed_at"], Value::Null);
 
-        assert!(set_enabled(&db, false, "cli").unwrap());
+        assert!(set_enabled(&mut db, false, "cli").unwrap());
         assert!(!enabled(&db));
         let status = status_json(&db);
         assert_eq!((status["agents"].as_str(), status["enabled"].as_bool()), (Some("off"), Some(false)));
         assert!(status["changed_at"].as_f64().is_some());
         assert!(status["message"].as_str().unwrap().contains("zone agents on"));
         // The same again changes nothing and records nothing.
-        assert!(!set_enabled(&db, false, "cli").unwrap());
-        assert!(set_enabled(&db, true, "page").unwrap());
+        assert!(!set_enabled(&mut db, false, "cli").unwrap());
+        assert!(set_enabled(&mut db, true, "page").unwrap());
         assert!(enabled(&db));
         assert_eq!(db.meta_get(SETTING).unwrap(), None, "on is stored as nothing at all, as before the switch existed");
 

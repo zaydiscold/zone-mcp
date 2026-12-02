@@ -338,14 +338,7 @@ fn take(inner: &Inner, db: &Mutex<Db>, receiver: &mut Receiver, raw: &[u8]) -> (
         Step::Complete { shape, payload } => (shape, payload),
     };
     publish(inner, receiver, Some("storing"), None);
-    let outcome = match db.lock() {
-        Ok(mut db) => {
-            let outcome = receive::import(&mut db, &shape, &payload, paths::now_unix());
-            receive::record_events(&db, &outcome, payload.len(), color);
-            outcome
-        }
-        Err(_) => Outcome::NotStored("The library is unavailable just now. Trying again.".to_string()),
-    };
+    let outcome = receive::import_shared(db, &shape, &payload, paths::now_unix(), color);
     match &outcome {
         Outcome::Stored(stored) => info!(
             "flash: {} sent {} items, {} new or changed{}{}",

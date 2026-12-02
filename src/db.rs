@@ -545,6 +545,7 @@ pub struct FlashKey {
     pub owner: FlashKeyOwner,
 }
 
+#[derive(Clone)]
 pub enum FlashKeyOwner {
     /// A paired phone, by the id of its row.
     Device(String),
@@ -3718,6 +3719,56 @@ mod tests {
             .unwrap();
         assert_eq!(mac_c.reconcile_live_ids_durable(Some("PHONE-1"), &manifest, 210.0).unwrap(), 0);
         assert!(!mac_c.get("NOTE-PHONE-2").unwrap().unwrap().deleted);
+    }
+
+    #[test]
+    fn flash_sealed_before_newer_link_edit_is_kept_while_newer_flash_can_restore() {
+        let mut db = Db::open_in_memory().unwrap();
+        let newer = Item {
+            id: "NOTE-1".into(),
+            kind: "note".into(),
+            source: None,
+            created_at: 100.0,
+            updated_at: 200.0,
+            text: "newer link edit".into(),
+            title: None,
+            duration_s: None,
+            engine: None,
+            status: None,
+            extra: "{}".into(),
+            rev: Some("rev-2".into()),
+            deleted: false,
+        };
+        let link_delivery = Delivery { carrier: Carrier::Link, device_id: Some("phone"), received_at: 205.0 };
+        db.apply_items(&[newer], &link_delivery).unwrap();
+
+        let older = Item {
+            id: "NOTE-1".into(),
+            kind: "note".into(),
+            source: None,
+            created_at: 100.0,
+            updated_at: 150.0,
+            text: "older flash copy".into(),
+            title: None,
+            duration_s: None,
+            engine: None,
+            status: None,
+            extra: "{}".into(),
+            rev: Some("rev-1".into()),
+            deleted: false,
+        };
+        let flash_delivery = Delivery { carrier: Carrier::Flash, device_id: Some("phone"), received_at: 210.0 };
+        // Sealed at 180.0 (before the 200.0 Link edit): must NOT wind the row back.
+        let (applied, _) = db.apply_items_noting_sealed(std::slice::from_ref(&older), &flash_delivery, Some(180.0)).unwrap();
+        assert_eq!(applied.kept_newer, 1);
+        assert_eq!(applied.replaced, 0);
+        let row = db.get("NOTE-1").unwrap().unwrap();
+        assert_eq!(row.text, "newer link edit");
+
+        // Sealed at 250.0 (after the 200.0 Link edit, e.g. phone restored an older backup): phone wins.
+        let (applied2, _) = db.apply_items_noting_sealed(&[older], &flash_delivery, Some(250.0)).unwrap();
+        assert_eq!(applied2.replaced, 1);
+        assert_eq!(db.get("NOTE-1").unwrap().unwrap().text, "older flash copy");
     }
 
 }

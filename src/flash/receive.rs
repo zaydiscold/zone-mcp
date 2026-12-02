@@ -658,6 +658,56 @@ pub fn import(db: &mut Db, shape: &Shape, sealed: &[u8], now: f64) -> Outcome {
         Ok(result) => result,
         Err(error) => Err(Problem::Storage(error)),
     };
+    outcome_from_result(result)
+}
+
+/// Imports a Flash payload through a shared daemon `Db` mutex without holding the lock across
+/// AES-GCM decryption, decompression, JSON parsing or check-digest verification. Link acks and
+/// web requests stay unblocked during the CPU work; the lock is only held briefly to read candidate
+/// keys and then to commit the already-parsed items.
+pub fn import_shared(db: &std::sync::Mutex<Db>, shape: &Shape, sealed: &[u8], now: f64, color: bool) -> Outcome {
+    let keys = match db.lock() {
+        Ok(guard) => match guard.stored_flash(shape.session, shape.total_len, shape.k, shape.chunk) {
+            Ok(Some(earlier)) => {
+                let outcome = Outcome::AlreadyStored(Box::new(earlier));
+                record_events(&guard, &outcome, sealed.len(), color);
+                return outcome;
+            }
+            Ok(None) => match guard.flash_keys(now) {
+                Ok(keys) => keys,
+                Err(error) => return outcome_from_result(Err(Problem::Storage(error))),
+            },
+            Err(error) => return outcome_from_result(Err(Problem::Storage(error))),
+        },
+        Err(_) => return Outcome::NotStored("The library is unavailable just now. Trying again.".to_string()),
+    };
+
+    let (owner, flash) = match open_with_keys(&keys, sealed) {
+        Ok(opened) => opened,
+        Err(problem) => {
+            let outcome = outcome_from_result(Err(problem));
+            if let Ok(guard) = db.lock() {
+                record_events(&guard, &outcome, sealed.len(), color);
+            }
+            return outcome;
+        }
+    };
+
+    match db.lock() {
+        Ok(mut guard) => {
+            let result = match guard.atomically(|db| store_opened(db, shape, &owner, &flash, now)) {
+                Ok(result) => result,
+                Err(error) => Err(Problem::Storage(error)),
+            };
+            let outcome = outcome_from_result(result);
+            record_events(&guard, &outcome, sealed.len(), color);
+            outcome
+        }
+        Err(_) => Outcome::NotStored("The library is unavailable just now. Trying again.".to_string()),
+    }
+}
+
+fn outcome_from_result(result: Result<Stored, Problem>) -> Outcome {
     match result {
         Ok(stored) => Outcome::Stored(Box::new(stored)),
         Err(Problem::Repeat(earlier)) => Outcome::AlreadyStored(Box::new(earlier)),
@@ -665,6 +715,19 @@ pub fn import(db: &mut Db, shape: &Shape, sealed: &[u8], now: f64) -> Outcome {
         Err(Problem::Storage(error)) => Outcome::NotStored(format!("The library could not take the flash just now ({error:#}). Trying again.")),
         Err(Problem::Final(error)) => Outcome::Failed(format!("{error:#}")),
     }
+}
+
+fn open_with_keys(keys: &[crate::db::FlashKey], sealed: &[u8]) -> Result<(FlashKeyOwner, seal::Flash), Problem> {
+    if keys.is_empty() {
+        return Err(Problem::Final(anyhow::anyhow!(
+            "No phone is paired with this computer, so the flash cannot be opened. Choose Pair a phone in your library, scan the code with the phone, then flash again."
+        )));
+    }
+    let Some((packed, owner)) = keys.iter().find_map(|k| seal::unseal(&k.key, sealed).map(|packed| (packed, k.owner.clone()))) else {
+        return Err(Problem::NotOpened(not_paired_words()));
+    };
+    let flash = seal::inflate(&packed).and_then(|json| seal::parse(&json)).map_err(Problem::Final)?;
+    Ok((owner, flash))
 }
 
 /// Opens a payload with one given key and reads it, without storing anything.
@@ -680,15 +743,14 @@ fn import_inner(db: &mut Db, shape: &Shape, sealed: &[u8], now: f64) -> Result<S
         return Err(Problem::Repeat(earlier));
     }
     let keys = db.flash_keys(now).map_err(Problem::Storage)?;
-    if keys.is_empty() {
-        return Err(Problem::Final(anyhow::anyhow!(
-            "No phone is paired with this computer, so the flash cannot be opened. Choose Pair a phone in your library, scan the code with the phone, then flash again."
-        )));
+    let (owner, flash) = open_with_keys(&keys, sealed)?;
+    store_opened(db, shape, &owner, &flash, now)
+}
+
+fn store_opened(db: &mut Db, shape: &Shape, owner: &FlashKeyOwner, flash: &seal::Flash, now: f64) -> Result<Stored, Problem> {
+    if let Some(earlier) = db.stored_flash(shape.session, shape.total_len, shape.k, shape.chunk).map_err(Problem::Storage)? {
+        return Err(Problem::Repeat(earlier));
     }
-    let Some((packed, owner)) = keys.iter().find_map(|k| seal::unseal(&k.key, sealed).map(|packed| (packed, &k.owner))) else {
-        return Err(Problem::NotOpened(not_paired_words()));
-    };
-    let flash = seal::inflate(&packed).and_then(|json| seal::parse(&json)).map_err(Problem::Final)?;
     let (device, paired, offer) = match owner {
         FlashKeyOwner::Device(endpoint_id) => {
             db.touch_device(endpoint_id, &flash.phone, now).map_err(Problem::Storage)?;
