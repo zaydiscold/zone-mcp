@@ -59,7 +59,7 @@ fn skill_markdown(access: &Access) -> String {
          ## Quick Start\n\n\
          - **Voice notes to triage:** `list_items` (`kinds: [\"note\"]`, `unprocessed_only: true`, `order: \"oldest\"`). {}\n\
          - **Latest clip (\"what I just sent\"):** `list_items` (`kinds: [\"clip\"]`, `limit: 1`) or resource `zone://clip/latest`.\n\
-         - **Meeting transcript:** `list_items` (`kinds: [\"meeting\"]`) then `get_items` for the full `Speaker: words` transcript.\n\
+         - **Meeting transcript:** `list_items` (`kinds: [\"meeting\"]`) then `get_meeting` for turns with times, speaker talk time, and speaker/time/word filtering.\n\
          - **Search speech:** `search_items` (handles stems, plurals, and common recognition slips).\n\n\
          ## References (load on demand)\n\n\
          - `{SKILL_WORKFLOWS_URI}` — Step-by-step recipes for note triage, meeting notes, pagination, and clipping.\n\
@@ -88,7 +88,7 @@ fn skill_workflows_markdown(access: &Access) -> String {
          5. {}\n\n\
          ## Summarize a Meeting\n\n\
          1. Call `list_items` with `kinds: [\"meeting\"]` (add `when` if a day or range was mentioned).\n\
-         2. Fetch the full transcript with `get_items` (lines use `Speaker: words`).\n\
+         2. Fetch structured turns and speaker talk time with `get_meeting` (filter by `speaker`, `after`/`before`, or `query` for long meetings).\n\
          3. Separate decisions, open questions, and action items with owners.\n\n\
          ## Pick Up a Clip\n\n\
          - Read `zone://clip/latest` or call `list_items` with `kinds: [\"clip\"]` and `limit: 1`.\n\
