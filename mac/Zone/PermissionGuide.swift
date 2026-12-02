@@ -294,7 +294,7 @@ final class PermissionGuide {
         let text = NSAttributedString(string: name, attributes: attributes)
         text.draw(at: NSPoint(x: 50, y: (rect.height - text.size().height) / 2))
         if toggle {
-            let accent = dark ? NSColor(srgbRed: 0x9B / 255, green: 0x7D / 255, blue: 0xFF / 255, alpha: 1) : NSColor(srgbRed: 0x7A / 255, green: 0x5A / 255, blue: 0xF0 / 255, alpha: 1)
+            let accent = ZoneAccentStore.shared.choice.nsColor(dark: dark)
             let track = NSRect(x: rect.width - 12 - 34, y: (rect.height - 20) / 2, width: 34, height: 20)
             accent.setFill()
             NSBezierPath(roundedRect: track, xRadius: 10, yRadius: 10).fill()

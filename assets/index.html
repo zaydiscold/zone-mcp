@@ -6,7 +6,7 @@
 <meta name="color-scheme" content="dark light">
 <meta name="referrer" content="no-referrer">
 <title>Zone</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232a2a2a'/%3E%3Ccircle cx='16' cy='16' r='6' fill='%239b7dff'/%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232a2a2a'/%3E%3Ccircle cx='16' cy='16' r='6' fill='%23ffa341'/%3E%3C/svg%3E">
 <link rel="preload" href="/font/zone-serif.woff2" as="font" type="font/woff2" crossorigin>
 <style nonce="__NONCE__">
 /* Zone's look, as in the iPhone app and Zone for Mac: warm paper and ink, one accent used
@@ -33,8 +33,8 @@
      1.25 so the curve meets the edge where an 8 or 16 pt continuous corner does. */
   --r-key: 8px; --r-card: 16px;
   --qr-paper: #f7f2e4; --qr-ink: #2a2a2a;
-  /* The accent: bright on dark paper, a deeper tone of the same hue on cream. */
-  --ad: #9b7dff; --atd: #a68bff; --al: #7a52ff; --atl: #6a4bdb;
+  /* The accent: bright on dark paper, a deeper tone of the same hue on cream (matches Zone 1.0.6 AccentChoice). */
+  --ad: #c48aff; --atd: #c48aff; --al: #7149e8; --atl: #5e38cf;
   --accent: var(--ad); --accent-text: var(--atd);
   --accent-wash: color-mix(in srgb, var(--accent) 20%, transparent);
   /* The iPhone app has one accent and no colors per kind: a kind shows in its icon and in
@@ -46,10 +46,10 @@
   --settle: cubic-bezier(0.22, 1, 0.36, 1);
   --bar: 64px;
 }
-:root[data-accent="ice"] { --ad: #8ee8ff; --atd: #8ee8ff; --al: #007d9d; --atl: #0a6b84; }
-:root[data-accent="ember"] { --ad: #ff9a6b; --atd: #ff9a6b; --al: #d14200; --atl: #a6461e; }
-:root[data-accent="mint"] { --ad: #a9dec4; --atd: #a9dec4; --al: #16844e; --atl: #32644d; }
-:root[data-accent="rose"] { --ad: #f2b8cf; --atd: #f2b8cf; --al: #db246d; --atl: #923d61; }
+:root[data-accent="ice"] { --ad: #a5d6e4; --atd: #a5d6e4; --al: #007d9d; --atl: #0a6b84; }
+:root[data-accent="ember"] { --ad: #ffa341; --atd: #ffa341; --al: #d14200; --atl: #a6461e; }
+:root[data-accent="mint"] { --ad: #8ce6be; --atd: #8ce6be; --al: #0e8657; --atl: #0b6e47; }
+:root[data-accent="rose"] { --ad: #f6acbe; --atd: #f6acbe; --al: #c44068; --atl: #9e2d50; }
 :root[data-theme="light"] {
   --paper: #f1e9d2; --card: #f7f2e4; --field: #f6efdb; --ink: #333333; --muted: #555555; --quiet: #686660;
   --faint: rgba(51, 51, 51, 0.5); --rule: rgba(51, 51, 51, 0.18); --rule-strong: rgba(51, 51, 51, 0.32);
@@ -553,7 +553,7 @@ pre.preview { margin: 0; height: 240px; overflow: auto; padding: 12px 14px; bord
   };
   const sourceName = (s) => (SOURCES[s] ? SOURCES[s][0] : s);
   const ACCENT_NAMES = { violet: "Violet", ice: "Ice", ember: "Ember", mint: "Mint", rose: "Rose" };
-  const ACCENT_HEX = { violet: "#9b7dff", ice: "#8ee8ff", ember: "#ff9a6b", mint: "#a9dec4", rose: "#f2b8cf" };
+  const ACCENT_HEX = { violet: "#c48aff", ice: "#a5d6e4", ember: "#ffa341", mint: "#8ce6be", rose: "#f6acbe" };
 
   const store = {
     get(key, fallback) { try { return localStorage.getItem("zone." + key) || fallback; } catch (_) { return fallback; } },
@@ -1287,6 +1287,10 @@ pre.preview { margin: 0; height: 240px; overflow: auto; padding: 12px 14px; bord
     const kindLine = (kind, sum) => h("div", { class: "line kc-" + kind }, h("div", { class: "l" }, h("b", null, KIND_NAMES[kind] || kind), h("small", null, KIND_WHAT[kind] || ""), h("div", { class: "kbar" }, h("i", { style: null, "data-w": String(Math.round((sum.items / total) * 100)) }))),
       h("div", { class: "r" }, sum.items.toLocaleString(), h("small", null, plural(sum.words, "word", "words") + (sum.seconds ? ", " + duration(sum.seconds) : ""))));
     const weekdayNames = Array.from({ length: 7 }, (_, i) => new Date(2026, 10, 2 + i).toLocaleDateString([], { weekday: "short" }));
+    const hi = stats.highlights || {};
+    const hiNotes = hi.notes || { items: 0, words: 0, seconds: 0, month_items: 0, month_words: 0, best_day: null };
+    const hiMeetings = hi.meetings || { items: 0, words: 0, seconds: 0, month_items: 0, month_words: 0, best_day: null };
+    const bestWords = hi.best_words_day || null;
     const node = h("div", null,
       h("div", { class: "vhead" }, h("h1", null, "Statistics"), h("span", { class: "sub" }, (who ? "From " + who + ". " : "") + "Counted on this computer, in " + stats.timezone + ". A voice note counts once.")),
       h("div", { class: "grid2" },
@@ -1297,6 +1301,18 @@ pre.preview { margin: 0; height: 240px; overflow: auto; padding: 12px 14px; bord
           figure("All time", stats.all.items.toLocaleString(), plural(stats.all.words, "word", "words")),
           figure("Time spoken", duration(stats.all.seconds) || "0 s", (duration(stats.week.seconds) || "0 s") + " in the last 7 days"),
           figure("Days in a row", String(stats.streak_days), plural(stats.active_days, "day", "days") + " with something said"))),
+        h("section", { class: "box wide" }, h("h2", null, "Notes & Meetings"), h("p", null, "Your longer-form recordings, separated from quick keyboard dictations."),
+          h("div", { class: "figs" },
+            h("a", { class: "fig", href: href("notes"), style: "text-decoration:none;color:inherit" },
+              h("small", null, "Voice notes"),
+              h("b", null, hiNotes.items.toLocaleString()),
+              h("span", null, plural(hiNotes.words, "word", "words") + (hiNotes.month_items ? " · " + hiNotes.month_items.toLocaleString() + " last 30 days" : ""))),
+            h("a", { class: "fig", href: href("meetings"), style: "text-decoration:none;color:inherit" },
+              h("small", null, "Meetings"),
+              h("b", null, hiMeetings.items.toLocaleString()),
+              h("span", null, (duration(hiMeetings.seconds) || "0 s") + (hiMeetings.words ? " · " + plural(hiMeetings.words, "word", "words") : ""))),
+            figure("Busiest notes day", hiNotes.best_day ? plural(hiNotes.best_day.items, "note", "notes") : "None yet", hiNotes.best_day ? shortDate(hiNotes.best_day.day) + " · " + plural(hiNotes.best_day.words, "word", "words") : "Record a voice note"),
+            figure("Most words in a day", bestWords ? bestWords.words.toLocaleString() : "0", bestWords ? shortDate(bestWords.day) + " · " + plural(bestWords.items, "item", "items") : "Across all kinds"))),
         h("section", { class: "box wide chartbox" }, h("h2", null, "Each day, last 30 days"), svgBars(stats.days.map(stacks), { titles: dayTitles(stats.days), label: "Items per day by kind" }),
           h("div", { class: "axis" }, h("span", null, shortDate(stats.days[0].day)), h("span", null, "Today")),
           h("div", { class: "legend" }, ["dictation", "note", "meeting", "clip"].map((k) => h("span", { class: "kc-" + k }, h("i"), KIND_NAMES[k])))),
@@ -1308,7 +1324,10 @@ pre.preview { margin: 0; height: 240px; overflow: auto; padding: 12px 14px; bord
           svgBars(stats.weekdays, { titles: stats.weekdays.map((n, i) => weekdayNames[i] + ": " + plural(n, "item", "items")), label: "Items by day of the week" }),
           h("div", { class: "axis" }, weekdayNames.map((name) => h("span", null, name)))),
         h("section", { class: "box" }, h("h2", null, "Records"),
-          h("div", { class: "line" }, h("div", { class: "l" }, "Most in one day"), h("div", { class: "r" }, stats.best_day ? plural(stats.best_day.items, "item", "items") + ", " + shortDate(stats.best_day.day) : "None yet")),
+          h("div", { class: "line" }, h("div", { class: "l" }, "Most recordings in one day"), h("div", { class: "r" }, stats.best_day ? plural(stats.best_day.items, "item", "items") + ", " + shortDate(stats.best_day.day) : "None yet")),
+          h("div", { class: "line" }, h("div", { class: "l" }, "Most words in one day"), h("div", { class: "r" }, bestWords ? plural(bestWords.words, "word", "words") + ", " + shortDate(bestWords.day) : "None yet")),
+          h("div", { class: "line" }, h("div", { class: "l" }, "Most voice notes in one day"), h("div", { class: "r" }, hiNotes.best_day ? plural(hiNotes.best_day.items, "note", "notes") + ", " + shortDate(hiNotes.best_day.day) : "None yet")),
+          h("div", { class: "line" }, h("div", { class: "l" }, "Meeting time recorded"), h("div", { class: "r" }, hiMeetings.items ? (duration(hiMeetings.seconds) || "0 s") + " (" + plural(hiMeetings.items, "meeting", "meetings") + ")" : "None yet")),
           h("div", { class: "line" }, h("div", { class: "l" }, "First item"), h("div", { class: "r" }, stats.first_day ? longDate(stats.first_day, true) : "None yet")),
           h("div", { class: "line" }, h("div", { class: "l" }, "Words a day, last 30 days"), h("div", { class: "r" }, Math.round(stats.month.words / 30).toLocaleString())))));
     node.querySelectorAll("[data-w]").forEach((bar) => { bar.style.width = bar.dataset.w + "%"; });

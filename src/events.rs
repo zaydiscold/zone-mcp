@@ -102,6 +102,10 @@ pub fn describe(event: &Value) -> String {
             }
             line
         }
+        "link_reconciled" => format!(
+            "{device} reconciled library: {} removed",
+            plural(event["pruned"].as_u64().unwrap_or(0), "stale item", "stale items")
+        ),
         "link_refused" => {
             let why = match text("reason") {
                 "not_paired" => "it is not paired with this computer",

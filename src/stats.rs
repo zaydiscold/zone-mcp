@@ -91,6 +91,29 @@ pub fn summary(db: &Db, clock: &Clock, filter: &Filter) -> Result<Value> {
 
     let busiest = |counts: &[i64]| counts.iter().enumerate().filter(|(_, n)| **n > 0).max_by_key(|(i, n)| (**n, std::cmp::Reverse(*i))).map(|(i, _)| i);
     let best_day = days.iter().max_by_key(|(name, day)| (day.total.items, std::cmp::Reverse((*name).clone()))).map(|(name, day)| json!({ "day": name, "items": day.total.items, "words": day.total.words }));
+    let best_words_day = days
+        .iter()
+        .filter(|(_, day)| day.total.words > 0)
+        .max_by_key(|(name, day)| (day.total.words, std::cmp::Reverse((*name).clone())))
+        .map(|(name, day)| json!({ "day": name, "words": day.total.words, "items": day.total.items }));
+    let best_kind_day = |kind: &str| {
+        days.iter()
+            .filter_map(|(name, day)| day.kinds.get(kind).filter(|sum| sum.items > 0).map(|sum| (name, *sum)))
+            .max_by_key(|(name, sum)| (sum.items, sum.words, std::cmp::Reverse((*name).clone())))
+            .map(|(name, sum)| json!({ "day": name, "items": sum.items, "words": sum.words, "seconds": sum.seconds.round() }))
+    };
+    let kind_highlight = |kind: &str| {
+        let all_k = kinds.get(kind).copied().unwrap_or_default();
+        let month_k = month_kinds.get(kind).copied().unwrap_or_default();
+        json!({
+            "items": all_k.items,
+            "words": all_k.words,
+            "seconds": all_k.seconds.round(),
+            "month_items": month_k.items,
+            "month_words": month_k.words,
+            "best_day": best_kind_day(kind),
+        })
+    };
     let kind_map = |sums: &BTreeMap<String, Sum>| Value::Object(sums.iter().map(|(kind, sum)| (kind.clone(), sum.json())).collect());
     let day_counts: Map<String, Value> = days.iter().map(|(name, day)| (name.clone(), json!(day.total.items))).collect();
 
@@ -101,6 +124,11 @@ pub fn summary(db: &Db, clock: &Clock, filter: &Filter) -> Result<Value> {
         "all": all.json(),
         "by_kind": kind_map(&kinds),
         "by_kind_month": kind_map(&month_kinds),
+        "highlights": {
+            "notes": kind_highlight("note"),
+            "meetings": kind_highlight("meeting"),
+            "best_words_day": best_words_day,
+        },
         "days": chart,
         "hours": hours,
         "busiest_hour": busiest(&hours),
@@ -178,6 +206,11 @@ mod tests {
         assert_eq!(stats["streak_days"], 2);
         assert_eq!(stats["active_days"], 5);
         assert_eq!(stats["first_day"], "2026-10-08");
+        assert_eq!(stats["highlights"]["notes"]["items"], 1);
+        assert_eq!(stats["highlights"]["notes"]["best_day"]["day"], "2026-11-17");
+        assert_eq!(stats["highlights"]["meetings"]["items"], 1);
+        assert_eq!(stats["highlights"]["meetings"]["seconds"], 600.0);
+        assert_eq!(stats["highlights"]["best_words_day"]["day"], "2026-11-17");
         // A filter narrows every number.
         let notes = summary(&db, &clock, &Filter { kinds: vec!["note".into()], ..Default::default() }).unwrap();
         assert_eq!((notes["all"]["items"].as_i64(), notes["today"]["items"].as_i64()), (Some(1), Some(1)));

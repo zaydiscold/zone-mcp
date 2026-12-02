@@ -361,6 +361,7 @@ final class AppModel {
                 let fresh = try await client.status()
                 if fresh.items.total != status?.items.total { libraryDirty = true }
                 status = fresh
+                ZoneAccentStore.shared.update(fresh.look?.accentShown)
                 await supervise(fresh)
                 await chooseActivitySource()
             } catch {

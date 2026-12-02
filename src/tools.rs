@@ -956,6 +956,7 @@ pub fn sync_status(db: &mut Db, scope: &Scope) -> Result<Value> {
         },
         "backup_folder": backup_folder,
         "backup_folder_state": backup_folder_state,
+        "look": crate::web::look_json(db),
         "items": {
             "total": counts.total,
             "by_kind": kind_counts(&counts.by_kind),

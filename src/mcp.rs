@@ -41,27 +41,34 @@ const WATCH_EVERY: Duration = Duration::from_secs(2);
 /// call first anyway, so one that tries finds out why at once.
 const OFF_TOOL: &str = "sync_status";
 
-/// The built-in skill served over SEP-2640 (`io.modelcontextprotocol/skills`).
+/// The built-in skill served over SEP-2640 (`io.modelcontextprotocol/skills`), structured for
+/// progressive disclosure: a concise `SKILL.md` entrypoint plus focused reference documents that
+/// agents fetch on demand via `resources/read`.
 const SKILL_URI: &str = "skill://zone/SKILL.md";
+const SKILL_WORKFLOWS_URI: &str = "skill://zone/references/workflows.md";
+const SKILL_SYNC_URI: &str = "skill://zone/references/sync-and-troubleshooting.md";
 const SKILL_NAME: &str = "zone";
 const SKILL_DESCRIPTION: &str =
     "Read and triage the person's spoken library from the Zone iPhone app: voice notes, dictations, meeting transcripts and clips.";
 
-/// Renders the built-in `SKILL.md` for this server's access level, ending with a newline.
+/// Renders the concise `SKILL.md` entrypoint for this server's access level, ending with a newline.
 fn skill_markdown(access: &Access) -> String {
     let mut out = format!(
         "---\nname: {SKILL_NAME}\ndescription: {SKILL_DESCRIPTION}\n---\n\n\
          # Zone\n\n{}\n\n\
-         ## Workflows\n\n\
-         - **Triage voice notes:** Call `list_items` with `kinds: [\"note\"]`, `unprocessed_only: true`, and `order: \"oldest\"` (follow `next_cursor` until empty). Use `get_items` for any note marked cut. Group actions into a concise checklist with each note's date. {}\n\
-         - **Read the latest clip (\"the thing I just sent you\"):** Call `list_items` with `kinds: [\"clip\"]` and `limit: 1`, or read resource `zone://clip/latest`. Clips are exact text, not speech.\n\
-         - **Summarize a meeting:** Call `list_items` with `kinds: [\"meeting\"]` (and `when` if a time was given), then `get_items` for the full transcript (`Speaker: words`). Pull out decisions, open questions, and action items.\n\
-         - **Search speech:** Call `search_items`. It handles plurals, word forms, and misheard words from speech recognition. Fix obvious recognition mistakes from context and quote only as much as the task needs.\n",
+         ## Quick Start\n\n\
+         - **Voice notes to triage:** `list_items` (`kinds: [\"note\"]`, `unprocessed_only: true`, `order: \"oldest\"`). {}\n\
+         - **Latest clip (\"what I just sent\"):** `list_items` (`kinds: [\"clip\"]`, `limit: 1`) or resource `zone://clip/latest`.\n\
+         - **Meeting transcript:** `list_items` (`kinds: [\"meeting\"]`) then `get_items` for the full `Speaker: words` transcript.\n\
+         - **Search speech:** `search_items` (handles stems, plurals, and common recognition slips).\n\n\
+         ## References (load on demand)\n\n\
+         - `{SKILL_WORKFLOWS_URI}` — Step-by-step recipes for note triage, meeting notes, pagination, and clipping.\n\
+         - `{SKILL_SYNC_URI}` — How Link, Flash, multi-computer sync reconciliation, and `sync_status` work.\n",
         tools::instructions(&access.scope),
         if access.read_only {
-            "This connection is read-only, so list the covered note ids instead of calling `mark_processed`."
+            "This connection is read-only; list the covered note ids instead of calling `mark_processed`."
         } else {
-            "Once the person agrees, call `mark_processed` on the covered note ids so they do not come back."
+            "After the person confirms, call `mark_processed` on the covered note ids."
         },
     );
     if !out.ends_with('\n') {
@@ -70,11 +77,68 @@ fn skill_markdown(access: &Access) -> String {
     out
 }
 
+fn skill_workflows_markdown(access: &Access) -> String {
+    format!(
+        "# Zone Workflows\n\n\
+         ## Triage Voice Notes\n\n\
+         1. Call `list_items` with `kinds: [\"note\"]`, `unprocessed_only: true`, `order: \"oldest\"`.\n\
+         2. Follow `next_cursor` until empty so older notes are not missed.\n\
+         3. Call `get_items` for any truncated note before summarizing it.\n\
+         4. Group follow-ups into a concise checklist with each note's date and fix obvious speech-recognition slips from context.\n\
+         5. {}\n\n\
+         ## Summarize a Meeting\n\n\
+         1. Call `list_items` with `kinds: [\"meeting\"]` (add `when` if a day or range was mentioned).\n\
+         2. Fetch the full transcript with `get_items` (lines use `Speaker: words`).\n\
+         3. Separate decisions, open questions, and action items with owners.\n\n\
+         ## Pick Up a Clip\n\n\
+         - Read `zone://clip/latest` or call `list_items` with `kinds: [\"clip\"]` and `limit: 1`.\n\
+         - Clips are exact pasted or shared text, not speech transcripts.\n\n\
+         ## Search Tips\n\n\
+         - Prefer `search_items` over manual scanning; it matches word stems and widens automatically when few hits appear.\n\
+         - Pass `kinds` or `when` to keep results focused and token-light.\n",
+        if access.read_only {
+            "This connection is read-only: report the covered note ids without calling `mark_processed`."
+        } else {
+            "Once the person agrees, call `mark_processed` on the covered note ids so they do not reappear."
+        },
+    )
+}
+
+fn skill_sync_markdown() -> String {
+    "# Zone Sync & Troubleshooting\n\n\
+     ## Checking Freshness\n\n\
+     - Call `sync_status` when the person asks whether recent recordings arrived, why a note is missing, or how the Mac/PC is paired.\n\
+     - `sync_status` reports paired phones, last sync time, transport path (direct or relay), library counts, and appearance settings.\n\n\
+     ## Carriers\n\n\
+     - **Link:** Encrypted peer-to-peer sync over LAN or relay with durable commits (`PRAGMA synchronous = FULL`) before acking.\n\
+     - **Reconciliation:** On manual Sync now, pairing, or full resend (when Keep Deleted is off), the phone sends authoritative live `note` and `meeting` IDs so multiple paired computers converge to identical counts.\n\
+     - **Flash:** Offline animated QR transfer sealed with the pairing key; never overwrites newer Link edits.\n\
+     - **Backup folder:** Optional iCloud Drive or local backup import.\n\n\
+     ## Agent Access Switch\n\n\
+     - If agent access is disabled (`zone agents off`), only `sync_status` is exposed and explains how the person can re-enable it.\n"
+        .to_string()
+}
+
+fn skill_file(access: &Access, uri: &str) -> Option<String> {
+    match uri {
+        SKILL_URI => Some(skill_markdown(access)),
+        SKILL_WORKFLOWS_URI => Some(skill_workflows_markdown(access)),
+        SKILL_SYNC_URI => Some(skill_sync_markdown()),
+        _ => None,
+    }
+}
+
 fn built_in_skill(access: &Access) -> Skill {
-    let body = skill_markdown(access);
+    let main_md = skill_markdown(access);
+    let workflows_md = skill_workflows_markdown(access);
+    let sync_md = skill_sync_markdown();
     let frontmatter = SkillFrontmatter::new(SKILL_NAME, SKILL_DESCRIPTION);
-    let resource = SkillResource::from_bytes(SKILL_URI, body.as_bytes());
-    Skill::new(SKILL_URI, frontmatter, SkillResources::Files(vec![resource]))
+    let files = vec![
+        SkillResource::from_bytes(SKILL_URI, main_md.as_bytes()),
+        SkillResource::from_bytes(SKILL_WORKFLOWS_URI, workflows_md.as_bytes()),
+        SkillResource::from_bytes(SKILL_SYNC_URI, sync_md.as_bytes()),
+    ];
+    Skill::new(SKILL_URI, frontmatter, SkillResources::Files(files))
 }
 
 pub struct ZoneServer {
@@ -309,8 +373,7 @@ impl ServerHandler for ZoneServer {
         if !self.agents_on() {
             return Err(ErrorData::invalid_request(agents::off_message(), None));
         }
-        if request.uri == SKILL_URI {
-            let text = skill_markdown(&self.access);
+        if let Some(text) = skill_file(&self.access, &request.uri) {
             return Ok(ReadResourceResult::new(vec![ResourceContents::text(text, request.uri).with_mime_type("text/markdown")]).into());
         }
         let text = {
@@ -399,12 +462,17 @@ mod tests {
         let md = skill_markdown(&rw);
         assert!(md.starts_with("---\nname: zone\n") && md.ends_with('\n'));
         assert!(md.contains("call `mark_processed`"));
+        assert!(md.contains(SKILL_WORKFLOWS_URI) && md.contains(SKILL_SYNC_URI));
         let SkillResources::Files(files) = &skill.resources else { panic!("expected file manifest") };
-        assert_eq!(files.len(), 1);
-        files[0].verify(md.as_bytes()).expect("digest and size match SKILL.md");
+        assert_eq!(files.len(), 3);
+        for file in files {
+            let content = skill_file(&rw, &file.uri).expect("every listed skill file is readable");
+            file.verify(content.as_bytes()).expect("digest and size match skill file");
+        }
 
         let ro = Access { read_only: true, ..Access::default() };
         let ro_md = skill_markdown(&ro);
         assert!(ro_md.contains("read-only"));
+        assert!(skill_workflows_markdown(&ro).contains("read-only"));
     }
 }

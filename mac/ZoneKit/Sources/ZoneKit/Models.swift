@@ -152,17 +152,31 @@ public struct StatusReport: Decodable, Equatable, Sendable {
         }
     }
 
+    /// The synced appearance and accent reported by zone (`look`).
+    public struct Look: Decodable, Equatable, Sendable {
+        public var appearance: String?
+        public var accent: String?
+        public var theme: String?
+        public var accentShown: String?
+
+        enum CodingKeys: String, CodingKey {
+            case appearance, accent, theme
+            case accentShown = "accent_shown"
+        }
+    }
+
     public var computer: Computer?
     public var phones: [Phone]
     public var lastSync: LastSync
     public var backupFolder: String?
     public var backupState: BackupState?
+    public var look: Look?
     public var items: Items
     public var dataDirectory: String?
     public var daemon: Daemon
 
     enum CodingKeys: String, CodingKey {
-        case computer, phones, items, daemon
+        case computer, phones, look, items, daemon
         case lastSync = "last_sync"
         case backupFolder = "backup_folder"
         case backupState = "backup_folder_state"
@@ -176,6 +190,7 @@ public struct StatusReport: Decodable, Equatable, Sendable {
         lastSync = try c.decodeIfPresent(LastSync.self, forKey: .lastSync) ?? LastSync()
         backupFolder = try c.decodeIfPresent(String.self, forKey: .backupFolder)
         backupState = try c.decodeIfPresent(BackupState.self, forKey: .backupState)
+        look = try c.decodeIfPresent(Look.self, forKey: .look)
         items = try c.decodeIfPresent(Items.self, forKey: .items) ?? Items()
         dataDirectory = try c.decodeIfPresent(String.self, forKey: .dataDirectory)
         daemon = try c.decodeIfPresent(Daemon.self, forKey: .daemon) ?? Daemon()

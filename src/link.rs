@@ -582,6 +582,42 @@ async fn exchange(
                     }
                 }
             }
+            Some("reconcile") => {
+                if let Some(obj) = frame.get("kinds").and_then(Value::as_object) {
+                    let mut kinds = std::collections::BTreeMap::new();
+                    for (kind, value) in obj {
+                        if let Some(list) = value.as_array() {
+                            let ids: Vec<String> = list.iter().filter_map(Value::as_str).map(String::from).collect();
+                            kinds.insert(kind.clone(), ids);
+                        }
+                    }
+                    if !kinds.is_empty() {
+                        let db = state.db.clone();
+                        let device_id = phone.id.clone();
+                        let endpoint_id = endpoint_id.to_string();
+                        let phone_name = phone.name.clone();
+                        let pruned = blocking(move || {
+                            let now = paths::now_unix();
+                            let mut db = db.lock().map_err(poisoned)?;
+                            let pruned = db.reconcile_live_ids_durable(device_id.as_deref(), &kinds, now)?;
+                            if pruned > 0 {
+                                events::record(
+                                    &db,
+                                    "link_reconciled",
+                                    json!({ "device": phone_name, "device_id": endpoint_id, "pruned": pruned }),
+                                );
+                            }
+                            Ok(pruned)
+                        })
+                        .await?;
+                        if pruned > 0 {
+                            tally.applied.deletions += pruned;
+                            tally.applied.removed += pruned;
+                            info!("link: {short} reconciled {pruned} deleted items");
+                        }
+                    }
+                }
+            }
             Some("bye") => return Ok("bye"),
             // A message from a newer phone that this version does not know.
             _ => {}

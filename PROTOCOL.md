@@ -117,7 +117,8 @@ Every object has `t`. Phone speaks first.
    - `{"t":"refused","reason":"not_paired"}` then close. Reasons: `not_paired`, `bad_secret`, `version`, `busy`.
 3. Phone, zero or more: `{"t":"items","seq":1,"items":[ ... ]}`. At most 500 items and 1 MiB of JSON per frame; `seq` starts at 1 and counts up within the session.
 4. Computer, for each: `{"t":"ack","seq":1,"stored":500}` after the batch is committed to disk.
-5. Phone: `{"t":"bye"}`. The computer finishes its stream and the session ends.
+5. Phone, optional (on manual Sync now, pairing, or `resend_all` when the computer mirrors deletions): `{"t":"reconcile","kinds":{"note":["<id>",...],"meeting":["<id>",...]}}`. Carries the phone's authoritative live IDs for notes and meetings so paired computers prune stale ghost copies and converge to identical counts. Dictations and clips are excluded; older receivers ignore the frame.
+6. Phone: `{"t":"bye"}`. The computer finishes its stream and the session ends.
 
 A phone may send `{"t":"ping"}` at any time after welcome, and the computer answers `{"t":"pong"}`. When `n` is a string or a number it is echoed, so the phone can match the answer to the ping it sent. A session with no frame for 60 seconds still ends. A phone that keeps one session open sends a ping inside that minute so quiet does not look like the other side has gone.
 

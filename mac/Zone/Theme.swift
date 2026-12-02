@@ -1,11 +1,69 @@
 import AppKit
+import Observation
 import SwiftUI
 
-/// Zone's look on the Mac, taken from the iPhone app: warm paper and ink, one purple accent,
+/// The five accents from Zone for iPhone 1.0.6 (`AccentChoice`).
+enum ZoneAccent: String, CaseIterable, Sendable {
+    case violet, ice, ember, mint, rose
+
+    var darkHex: UInt32 {
+        switch self {
+        case .violet: 0xC48AFF
+        case .ice: 0xA5D6E4
+        case .ember: 0xFFA341
+        case .mint: 0x8CE6BE
+        case .rose: 0xF6ACBE
+        }
+    }
+
+    var lightHex: UInt32 {
+        switch self {
+        case .violet: 0x7149E8
+        case .ice: 0x007D9D
+        case .ember: 0xD14200
+        case .mint: 0x0E8657
+        case .rose: 0xC44068
+        }
+    }
+
+    var lightTextHex: UInt32 {
+        switch self {
+        case .violet: 0x5E38CF
+        case .ice: 0x0A6B84
+        case .ember: 0xA6461E
+        case .mint: 0x0B6E47
+        case .rose: 0x9E2D50
+        }
+    }
+
+    func nsColor(dark: Bool) -> NSColor {
+        let hex = dark ? darkHex : lightHex
+        return NSColor(
+            srgbRed: CGFloat((hex >> 16) & 255) / 255,
+            green: CGFloat((hex >> 8) & 255) / 255,
+            blue: CGFloat(hex & 255) / 255,
+            alpha: 1
+        )
+    }
+}
+
+@MainActor
+@Observable
+final class ZoneAccentStore {
+    static let shared = ZoneAccentStore()
+    private(set) var choice: ZoneAccent = .violet
+
+    func update(_ raw: String?) {
+        guard let raw, let next = ZoneAccent(rawValue: raw.lowercased()), next != choice else { return }
+        choice = next
+    }
+}
+
+/// Zone's look on the Mac, taken from the iPhone app: warm paper and ink, one chosen accent,
 /// a serif for the wordmark and headlines. Flat surfaces with 1 pt rules and hard-edged
 /// shadows. No blur, no gradients on surfaces. Dark is the default face.
 enum Zone {
-    static let accent = Color(hex: 0x9B7DFF)
+    @MainActor static var accent: Color { Color(hex: ZoneAccentStore.shared.choice.darkHex) }
     /// Errors and warnings only.
     static let alarm = Color(hex: 0xFF6B6B)
     /// One duration for every state change.
@@ -44,13 +102,15 @@ enum Zone {
     static func field(_ scheme: ColorScheme) -> Color {
         scheme == .dark ? Color(hex: 0x262626) : Color(hex: 0xF6EFDB)
     }
-    /// Purple as text. The accent reads 2.6:1 on cream, so light paper gets a deeper tone.
-    static func accentText(_ scheme: ColorScheme) -> Color {
-        scheme == .dark ? accent : Color(hex: 0x6A4BDB)
+    /// Accent as text. Light paper gets a deeper tone of the same hue.
+    @MainActor static func accentText(_ scheme: ColorScheme) -> Color {
+        let choice = ZoneAccentStore.shared.choice
+        return Color(hex: scheme == .dark ? choice.darkHex : choice.lightTextHex)
     }
-    /// Purple as a shape (the wave, dots, progress). The iPhone app's tone on cream.
-    static func accentGraphic(_ scheme: ColorScheme) -> Color {
-        scheme == .dark ? accent : Color(hex: 0x7A52FF)
+    /// Accent as a shape (the wave, dots, progress). Matches Zone for iPhone's tone on cream.
+    @MainActor static func accentGraphic(_ scheme: ColorScheme) -> Color {
+        let choice = ZoneAccentStore.shared.choice
+        return Color(hex: scheme == .dark ? choice.darkHex : choice.lightHex)
     }
     /// The iPhone app's corners: a key is 8 pt, a card 16 pt, both continuous.
     static let keyRadius: CGFloat = 8

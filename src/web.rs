@@ -834,6 +834,11 @@ impl Look {
     }
 }
 
+/// The current appearance and accent settings for status reporters (Mac app, CLI).
+pub fn look_json(db: &Db) -> Value {
+    Look::of(db).json()
+}
+
 fn clipboard_json(db: &Db) -> Value {
     let tool = crate::clip::tool_name();
     json!({

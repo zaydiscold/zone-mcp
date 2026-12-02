@@ -868,6 +868,116 @@ impl Db {
         Ok((applied, arrived))
     }
 
+    /// Reconciles authoritative live ID sets per kind (`note`, `meeting`) sent by a phone,
+    /// marking stale ghost copies deleted on disk with `PRAGMA synchronous = FULL`.
+    /// Dictations and clips are never pruned here because phones keep rolling windows for them.
+    pub fn reconcile_live_ids_durable(
+        &mut self,
+        device_id: Option<&str>,
+        kinds: &std::collections::BTreeMap<String, Vec<String>>,
+        now: f64,
+    ) -> Result<usize> {
+        let toggle = self.conn.is_autocommit();
+        if toggle {
+            let _ = self.conn.pragma_update(None, "synchronous", "FULL");
+        }
+        let outcome = self.reconcile_live_ids(device_id, kinds, now);
+        if toggle {
+            let _ = self.conn.pragma_update(None, "synchronous", "NORMAL");
+        }
+        outcome
+    }
+
+    /// Reconciles live IDs inside one transaction. Returns how many stale items were removed.
+    pub fn reconcile_live_ids(
+        &mut self,
+        device_id: Option<&str>,
+        kinds: &std::collections::BTreeMap<String, Vec<String>>,
+        now: f64,
+    ) -> Result<usize> {
+        const AUTHORITATIVE: &[&str] = &["note", "meeting"];
+        const DROP: &str = "UPDATE items SET deleted = 1, text = '', title = NULL, extra = '{}', words = 0, \
+             updated_at = CASE WHEN updated_at < ?2 THEN ?2 ELSE updated_at END, received_at = ?2 \
+             WHERE id = ?1 AND deleted = 0";
+
+        let tx = self.write()?;
+        let distinct_phones: i64 = tx.query_row(
+            "SELECT count(DISTINCT phone_id) FROM devices WHERE phone_id IS NOT NULL",
+            [],
+            |row| row.get(0),
+        )?;
+        let include_unattributed = distinct_phones <= 1;
+        if device_id.is_none() && !include_unattributed {
+            return Ok(0);
+        }
+
+        let mut pruned = 0usize;
+        for (kind, live_ids) in kinds {
+            if !AUTHORITATIVE.contains(&kind.as_str()) {
+                continue;
+            }
+            let live_set: std::collections::HashSet<String> = live_ids
+                .iter()
+                .map(|id| id.trim().to_ascii_uppercase())
+                .filter(|id| !id.is_empty())
+                .collect();
+
+            let stored_ids: Vec<String> = match (device_id, include_unattributed) {
+                (Some(pid), true) => {
+                    let mut stmt = tx.prepare_cached(
+                        "SELECT id FROM items WHERE kind = ?1 AND deleted = 0 AND (device_id = ?2 OR device_id IS NULL)",
+                    )?;
+                    stmt.query_map(params![kind, pid], |row| row.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?
+                }
+                (Some(pid), false) => {
+                    let mut stmt = tx.prepare_cached(
+                        "SELECT id FROM items WHERE kind = ?1 AND deleted = 0 AND device_id = ?2",
+                    )?;
+                    stmt.query_map(params![kind, pid], |row| row.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?
+                }
+                (None, true) => {
+                    let mut stmt = tx.prepare_cached("SELECT id FROM items WHERE kind = ?1 AND deleted = 0")?;
+                    stmt.query_map(params![kind], |row| row.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?
+                }
+                (None, false) => Vec::new(),
+            };
+
+            for stored_id in stored_ids {
+                if live_set.contains(&stored_id.trim().to_ascii_uppercase()) {
+                    continue;
+                }
+                // Drop folded recordings belonging exclusively to a pruned voice note so its
+                // text does not resurface in History as an orphan dictation.
+                if kind == "note" {
+                    let behind: Vec<String> = {
+                        let mut stmt = tx.prepare_cached(&format!(
+                            "SELECT i.id FROM items i JOIN items note ON note.id = ?1 AND note.kind = 'note' AND note.deleted = 0 \
+                             WHERE i.deleted = 0 AND i.kind = 'dictation' AND i.source = 'note' AND {RECORDING_OF_NOTE} \
+                             AND NOT EXISTS (SELECT 1 FROM items n WHERE n.kind = 'note' AND n.deleted = 0 AND n.id <> ?1 AND {})",
+                            RECORDING_OF_NOTE.replace("note.", "n.")
+                        ))?;
+                        stmt.query_map(params![stored_id], |row| row.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?
+                    };
+                    for recording_id in behind {
+                        tx.execute(DROP, params![recording_id, now])?;
+                    }
+                }
+                if tx.execute(DROP, params![stored_id, now])? == 1 {
+                    pruned += 1;
+                }
+            }
+        }
+
+        if pruned > 0 {
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES ('last_sync_link', ?1) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                params![now.to_string()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(pruned)
+    }
+
     // ---------------------------------------------------------------- reading
 
     pub fn list(&self, filter: &Filter, order: Order, limit: usize, cursor: Option<Cursor>) -> Result<Vec<Row>> {
@@ -3511,6 +3621,103 @@ mod tests {
         let check: String = db.conn.query_row("SELECT 'ok' FROM items_stem WHERE items_stem MATCH 'cedar' LIMIT 1", [], |row| row.get(0)).unwrap();
         assert_eq!(check, "ok");
         db.conn.execute_batch("INSERT INTO items_stem (items_stem) VALUES ('integrity-check')").unwrap();
+    }
+
+    #[test]
+    fn reconcile_converges_three_drifted_computers_without_touching_dictations_or_other_phones() {
+        let make = |id: &str, kind: &str, source: Option<&str>, ts: f64, text: &str| {
+            Item::from_json(&serde_json::json!({
+                "id": id,
+                "kind": kind,
+                "source": source,
+                "created_at": ts,
+                "updated_at": ts,
+                "text": text,
+                "duration_s": 5.0,
+            }))
+            .unwrap()
+        };
+
+        let mut mac_a = Db::open_in_memory().unwrap();
+        let mut mac_b = Db::open_in_memory().unwrap();
+        let mut mac_c = Db::open_in_memory().unwrap();
+
+        let delivery_a = Delivery { carrier: Carrier::Link, device_id: Some("PHONE-1"), received_at: 100.0 };
+        let delivery_backup = Delivery { carrier: Carrier::Backup, device_id: None, received_at: 100.0 };
+
+        // All three computers start with drifted note sets + a shared dictation.
+        mac_a
+            .apply_items(
+                &[
+                    make("NOTE-LIVE-1", "note", None, 10.0, "live note one"),
+                    make("NOTE-LIVE-2", "note", None, 20.0, "live note two"),
+                    make("NOTE-GHOST-A", "note", None, 30.0, "deleted on phone before"),
+                    make("DICT-BEHIND-GHOST-A", "dictation", Some("note"), 29.0, "deleted on phone before"),
+                    make("DICT-KEEP", "dictation", Some("keyboard"), 40.0, "ordinary dictation"),
+                    make("MEET-LIVE", "meeting", None, 50.0, "Alice: keep this meeting"),
+                ],
+                &delivery_a,
+            )
+            .unwrap();
+        mac_b
+            .apply_items(
+                &[
+                    make("NOTE-LIVE-1", "note", None, 10.0, "live note one"),
+                    make("NOTE-LIVE-2", "note", None, 20.0, "live note two"),
+                    make("NOTE-GHOST-B", "note", None, 35.0, "ghost from backup"),
+                    make("MEET-LIVE", "meeting", None, 50.0, "Alice: keep this meeting"),
+                    make("MEET-GHOST-B", "meeting", None, 55.0, "deleted meeting"),
+                ],
+                &delivery_backup,
+            )
+            .unwrap();
+        mac_c
+            .apply_items(
+                &[
+                    make("NOTE-LIVE-1", "note", None, 10.0, "live note one"),
+                    make("NOTE-LIVE-2", "note", None, 20.0, "live note two"),
+                    make("MEET-LIVE", "meeting", None, 50.0, "Alice: keep this meeting"),
+                ],
+                &delivery_a,
+            )
+            .unwrap();
+
+        let mut manifest = std::collections::BTreeMap::new();
+        // Mix casing to verify case-insensitive UUID matching, plus include dictation to verify it is ignored.
+        manifest.insert("note".to_string(), vec!["note-live-1".into(), "NOTE-LIVE-2".into()]);
+        manifest.insert("meeting".to_string(), vec!["MEET-LIVE".into()]);
+        manifest.insert("dictation".to_string(), vec![]);
+
+        assert_eq!(mac_a.reconcile_live_ids_durable(Some("PHONE-1"), &manifest, 200.0).unwrap(), 1);
+        assert_eq!(mac_b.reconcile_live_ids_durable(Some("PHONE-1"), &manifest, 200.0).unwrap(), 2);
+        assert_eq!(mac_c.reconcile_live_ids_durable(Some("PHONE-1"), &manifest, 200.0).unwrap(), 0);
+
+        let note_filter = Filter { kinds: vec!["note".into()], ..Default::default() };
+        let meeting_filter = Filter { kinds: vec!["meeting".into()], ..Default::default() };
+        assert_eq!(mac_a.count(&note_filter).unwrap(), 2);
+        assert_eq!(mac_b.count(&note_filter).unwrap(), 2);
+        assert_eq!(mac_c.count(&note_filter).unwrap(), 2);
+        assert_eq!(mac_a.count(&meeting_filter).unwrap(), 1);
+        assert_eq!(mac_b.count(&meeting_filter).unwrap(), 1);
+        assert_eq!(mac_c.count(&meeting_filter).unwrap(), 1);
+
+        // Dictation survives, while folded recording exclusively behind the pruned ghost note is gone.
+        assert!(!mac_a.get("DICT-KEEP").unwrap().unwrap().deleted);
+        assert!(mac_a.get("DICT-BEHIND-GHOST-A").unwrap().unwrap().deleted);
+
+        // Multi-phone isolation: notes from PHONE-2 are untouched when PHONE-1 reconciles.
+        mac_c.conn.execute(
+            "INSERT INTO devices (endpoint_id, phone_id, name, paired_at) VALUES ('ep-1', 'PHONE-1', 'Phone 1', 1.0), ('ep-2', 'PHONE-2', 'Phone 2', 2.0)",
+            [],
+        ).unwrap();
+        mac_c
+            .apply_items(
+                &[make("NOTE-PHONE-2", "note", None, 60.0, "second phone note")],
+                &Delivery { carrier: Carrier::Link, device_id: Some("PHONE-2"), received_at: 120.0 },
+            )
+            .unwrap();
+        assert_eq!(mac_c.reconcile_live_ids_durable(Some("PHONE-1"), &manifest, 210.0).unwrap(), 0);
+        assert!(!mac_c.get("NOTE-PHONE-2").unwrap().unwrap().deleted);
     }
 
 }

@@ -17,19 +17,20 @@ it is sent, so it never flashes the wrong face.
 
 The accent is used sparingly, as in the apps: the wordmark's dot, the state light, search
 marks, the calendar's dots, focus rings, your own turns in a meeting, and the tiles of the Flash
-picture. The main action is an ink key (cream on charcoal, charcoal on cream), never the accent. On the library page
+picture. The favicon and locked-page mark use Zone's signature Ember orange dot (`#FFA341` on dark,
+`#D14200` on light) for instant recognition alongside the iPhone's live recording dot. The main action
+is an ink key (cream on charcoal, charcoal on cream), never the accent. On the library page
 the accent is one of the iPhone app's five (`AccentChoice`: violet, ice, ember, mint, rose),
-with the app's own three tones for each: the bright one on dark paper, the deeper graphic tone
-as shapes on cream, the text tone as text on cream. Until one is chosen in Settings it is the
-iPhone's, when the phone says, else violet.
+matching Zone 1.0.6+ tones: bright on dark paper (`#C48AFF`, `#A5D6E4`, `#FFA341`, `#8CE6BE`, `#F6ACBE`),
+with deeper graphic and text tones on cream. Until one is chosen in Settings it follows the
+iPhone's accent when the phone reports one, else violet.
 
 Kinds have no colors of their own (2026-11-18, "Paper"): the iPhone app has one accent and
 none per kind, and the amber, teal and blue stripes read as decoration. A kind shows in its quiet
 icon and in words (the kind's label in the row's facts, a note's round checkbox).
 
 Two values were added for small text, measured against the paper: "quiet" text is ink at 62%
-in dark (`#A5A092`, 5.5:1) and `#686660` in light (4.7:1), and purple as small text in dark is
-`#A68BFF` (5.3:1) instead of `#9B7DFF` (4.6:1). The alarm color is `#FF6B6B` / `#B3261E`, for
+in dark (`#A5A092`, 5.5:1) and `#686660` in light (4.7:1). The alarm color is `#FF6B6B` / `#B3261E`, for
 errors only.
 
 ## Type
