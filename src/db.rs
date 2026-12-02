@@ -2132,7 +2132,10 @@ fn filter_sql(filter: &Filter) -> (String, Vec<Sql>) {
     let mut clause = String::from("i.deleted = 0");
     let mut args = Vec::new();
     if let Some(start) = filter.start {
-        clause.push_str(" AND i.created_at >= ?");
+        // A meeting covers a stretch of time: one still under way when the window opens
+        // belongs to it. Everything else is the moment it was said.
+        clause.push_str(" AND (i.created_at >= ? OR (i.kind = 'meeting' AND i.created_at + coalesce(i.duration_s, 0) > ?))");
+        args.push(Sql::Real(start));
         args.push(Sql::Real(start));
     }
     if let Some(end) = filter.end {
