@@ -4,6 +4,13 @@ How an iPhone running Zone gets its library (dictations, notes, meeting transcri
 computer running `zone`, the program in this repository. The phone is the source of truth and
 always the sender. The computer keeps a copy in SQLite and serves it to people and agents.
 
+Only text travels. Audio, voice prints and the tags a person puts on notes never leave the phone
+by any carrier here (a backup folder holds more, and zone reads only the text from it).
+
+This document was last checked against both sides on 2026-12-03: Zone for iPhone 1.0.7
+(`ZoneCore/Sources/ZoneCore/Link` in the app's source) and zone on `main` after 0.1.4. Where one
+side does less than the text allows, the text says which.
+
 Three carriers move the same items. All of them end in the same upsert into the same database.
 
 | Carrier | Network needed | Phone change needed | Automatic |
@@ -39,20 +46,29 @@ One item is one JSON object. Unknown fields are ignored by receivers and never a
   - `note`: a voice note saved in Zone's own library.
   - `meeting`: a recorded meeting with a transcript.
   - `clip`: text the person sent to the computer on purpose (see Clips below). Not something they said.
-- `source`: for dictations, where it was spoken: `keyboard`, `app`, `note`, or any other raw value the phone uses (pass through unchanged). Null for notes and meetings.
+- `source`: for dictations, where it was spoken: `keyboard`, `app`, `note`, or any other raw value the phone uses (pass through unchanged; the phone also has `remote`). For clips, how it was sent (see Clips). Null for notes and meetings.
 - `created_at`, `updated_at`: Unix seconds (since 1970-01-01 UTC), fractional. `updated_at` may equal `created_at`. A sender writes each with enough digits to read back as the same binary64 number (the shortest that does, as Swift and Rust print a `Double`), and a receiver parses numbers correctly rounded, so a time arrives to the last bit. (zone 0.1.0 parsed about one time in five one binary digit off, a few tenths of a microsecond.)
-- `text`: the full text. For a meeting, the whole transcript as readable text, one line per segment, `Speaker name: words` when speakers are known.
+- `text`: the full text. For a dictation, the words as Zone wrote them into the field (what the person sent), which can differ from what the recognizer heard (`extra.recognized`). For a meeting, the whole transcript as readable text, one line per segment in order of start time, `Speaker name: words` when the speaker is known and the words alone when not. The name is the one the person typed or Zone matched to a voice, else `Me` for the phone's owner, else `Speaker N`.
 - `title`: meetings only, else null.
 - `duration_s`: recorded audio seconds when known, else null.
 - `engine`, `status`: passed through from the phone, may be null.
-- `extra`: kind-specific details. For a meeting: `{"segments":[{"speaker":"Name or null","start":12.5,"end":15.0,"text":"..."}]}`. For a dictation, optional `recovered_from` (Unix seconds) and `destination`.
+- `extra`: kind-specific details, all optional, and a receiver ignores keys it does not know.
+  - Meeting: `{"segments":[{"speaker":"Name or null","start":12.5,"end":15.0,"text":"..."}],"diarizer":"..."}`. `start` and `end` are seconds of audio from the start of the recording. `diarizer` names what told the speakers apart. When the item would pass 1 MiB with its segments, the phone leaves `segments` out and sends `"segments_omitted": true`; `text` is still whole.
+  - Dictation: `recognized` (what the recognizer heard, when `text` reads differently), `recovered_from` (Unix seconds), `destination`, `interruptions` (a count).
+  - Not sent, by any version so far: which speaker is the phone's owner when that speaker has a name, whether a name was typed or guessed, the stretches of a meeting that were not recorded, and a note's tags.
 - `rev`: an opaque version string chosen by the sender (the phone uses a hash of the record's content). The computer stores it and never interprets it.
 
 A deletion is `{"id":"...","kind":"dictation","deleted":true,"updated_at":1794445300.0}`. The computer marks the item deleted (keeps the row, drops the text). Items the phone merely aged out of its own history (retention) are not deletions and are never sent as such: the computer is the long-term copy.
 
+What the phone leaves out of what it sends:
+
+- A dictation still being recorded or paused, and anything with no words.
+- A meeting whose transcript is not done. It is sent once it is, and sent again whole whenever its title, speakers or words change.
+- The recording behind a saved voice note: the note is sent, once, and the dictation it was made from is not (Zone for iPhone since late November 2026; earlier versions sent both, and a backup folder holds both, which is why the computer folds a recording into its note when it shows them).
+
 Merge rule on the computer:
 
-- From the phone itself (Link and Flash), the phone is the source of truth: an incoming item always replaces the stored row, and an incoming live item brings back a row that was deleted (the person restored it on the phone).
+- From the phone itself (Link and Flash), the phone is the source of truth: an incoming item always replaces the stored row, and an incoming live item brings back a row that was deleted (the person restored it on the phone). One exception, for Flash only: a flash that says when it was sealed (`sealed_at`, below) never replaces a row whose stored `updated_at` is later than that, because the flash was made before the edit or deletion Link has delivered since.
 - From a backup folder (which can be stale): insert when the id is new; otherwise replace only when the incoming `updated_at` is greater than or equal to the stored one, and never bring back a deleted row.
 
 One thing on the computer comes before that rule. The person can remove an item from the computer on the local page (the phone is not told, and agents cannot do it). The computer remembers the item's `updated_at` at that moment, and from then on, for every carrier:
@@ -68,9 +84,9 @@ A removed item is kept as a deleted row without its text, so every reader leaves
 A clip is a piece of text the person chose to send from the phone to the computer: what was on the phone's clipboard, something shared from another app, or something typed. It is an ordinary item with `kind` `clip`, so every carrier moves it and every reader can list it.
 
 - `source`: how it was sent: `clipboard`, `share`, `shortcut` or `typed`.
-- `text`: the text, at most 256 kB of UTF-8. `title`, `duration_s`, `engine` and `status` are null.
+- `text`: the text, at most 256 kB of UTF-8. The phone refuses to queue more than 256,000 bytes; the computer stores up to 262,144 and does not store a larger one (it counts as `rejected` in the `ack`). `title`, `duration_s`, `engine` and `status` are null.
 - `created_at`: when the person sent it.
-- The phone sends a clip at once (no waiting, unlike other changes) and holds it until the computer acknowledges it. A clip goes to every paired computer whose sending is switched on.
+- The phone sends a clip at once (no waiting, unlike other changes) and holds it until the computer acknowledges it. A clip goes to every paired computer whose sending is switched on. A clip the person takes back before its frame is written is not sent; one already written cannot be recalled.
 - Clips are not part of the phone's library and are not in a backup folder. Deleting one on the phone is not sent as a deletion.
 
 On the computer:
@@ -100,6 +116,10 @@ zone://pair?v=1&n=<endpoint id>&s=<secret>&name=<computer name>&r=<relay url>
 - `s`: 32 random bytes as 64 lowercase hex characters. One use, expires 10 minutes after it is shown.
 - `name`: percent-encoded display name of the computer.
 - `r`: optional, percent-encoded relay URL when the computer is pinned to one. Usually absent: iroh's default discovery finds the computer from `n`.
+- `exp`: optional, when the code runs out, as whole Unix seconds in decimal digits. **zone does not write it yet.** Zone for iPhone 1.0.7 reads it when present: a link whose `exp` has passed is refused on the phone, and the time left to confirm is the smaller of five minutes and what `exp` leaves. A link without `exp` is accepted as before. The computer's own record of the expiry is what decides, whatever the link says.
+- A receiver ignores parts it does not know. The phone refuses a link in which a part appears twice, one longer than 2,048 bytes, a version other than 1, and an `r` that is not an http or https URL. It shows `name` cut to 60 characters with control characters removed.
+
+On the phone the person scans or pastes the link only from Settings > Computers (a `zone://pair` link opened by iOS is ignored), is shown the computer's name, and has five minutes to confirm. The phone remembers the codes it has used and refuses to use one twice.
 
 ### Messages
 
@@ -107,7 +127,7 @@ Every object has `t`. Phone speaks first.
 
 1. Phone: `{"t":"hello","v":1,"phone":{"id":"<install UUID>","name":"My iPhone","app":"1.0.3 (2026111401)"},"pair":"<secret hex>"}`
    - `pair` is present only on the first connection after scanning a pairing link.
-   - `phone.appearance` and `phone.accent` are optional (newer Zone builds for iPhone may send them; a receiver must not require them, and zone 0.1.2 and earlier ignore them). They say how Zone looks on the phone, so the computer's page can match it:
+   - `phone.appearance` and `phone.accent` are optional (a receiver must not require them, and zone 0.1.2 and earlier ignore them). **Zone for iPhone 1.0.7 does not send them**: its `phone` object has `id`, `name` and `app` only, so the computer's page cannot follow a real phone's look yet. zone's test phone (`zone dev fake-phone --appearance --accent`) does send them. They say how Zone looks on the phone, so the computer's page can match it:
      - `appearance`: `"dark"` or `"light"`, the appearance Zone is drawn in on the phone at the time of the hello. When the app's own setting is Match iPhone, send what that comes to now (the system's current appearance), never `"system"`.
      - `accent`: the raw value of the accent chosen in Settings, Appearance: `"violet"`, `"ice"`, `"ember"`, `"mint"` or `"rose"`.
      - The computer stores each per phone when present and keeps the last value when a later hello leaves it out. A value it does not know is ignored. A flash's `phone` object may carry the same two fields.
@@ -116,11 +136,14 @@ Every object has `t`. Phone speaks first.
    - `{"t":"welcome","v":1,"computer":{"id":"<database UUID>","name":"studio","os":"macos","version":"0.1.1"},"items":1629,"resend_all":false}`
    - `{"t":"refused","reason":"not_paired"}` then close. Reasons: `not_paired`, `bad_secret`, `version`, `busy`.
 3. Phone, zero or more: `{"t":"items","seq":1,"items":[ ... ]}`. At most 500 items and 1 MiB of JSON per frame; `seq` starts at 1 and counts up within the session.
-4. Computer, for each: `{"t":"ack","seq":1,"stored":500}` after the batch is committed to disk.
-5. Phone, optional (on manual Sync now, pairing, or `resend_all` when the computer mirrors deletions): `{"t":"reconcile","kinds":{"note":["<id>",...],"meeting":["<id>",...]}}`. Carries the phone's authoritative live IDs for notes and meetings so paired computers prune stale ghost copies and converge to identical counts. Dictations and clips are excluded; older receivers ignore the frame.
+4. Computer, for each: `{"t":"ack","seq":1,"stored":500}` after the batch is committed to disk and synced. `stored` counts the items of the frame it took in. When some could not be stored (no id, kind or time, or a clip over its size limit) the ack also has `"rejected":<how many>`; they count as handled and the phone does not send them again. The phone requires `seq` to be the one it sent and reads nothing else from the ack.
+5. Phone, optional: `{"t":"reconcile","kinds":{"note":["<id>",...],"meeting":["<id>",...]}}`, after the last `ack` and before `bye`. It carries the ids of every note and meeting the phone has now (and would send: a meeting not yet transcribed is not in it), so a computer that missed a deletion drops what the phone no longer has and several paired computers end with the same notes and meetings.
+   - The phone sends it when the session is a manual Sync now, the first session after pairing, or one the computer answered with `resend_all`, and only for a computer whose "Keep what I delete here" switch is off. Both kinds are always present, an empty list included.
+   - The computer marks deleted every live note and meeting that this phone delivered (rows whose phone is not known count too while one phone is paired) and that is not in the list. A note's recording goes with it. It never touches dictations or clips, which the phone keeps only for a while, and ignores any other kind in `kinds`. Nothing is answered.
+   - zone 0.1.4 and earlier ignore the frame, as they do any `t` they do not know.
 6. Phone: `{"t":"bye"}`. The computer finishes its stream and the session ends.
 
-A phone may send `{"t":"ping"}` at any time after welcome, and the computer answers `{"t":"pong"}`. When `n` is a string or a number it is echoed, so the phone can match the answer to the ping it sent. A session with no frame for 60 seconds still ends. A phone that keeps one session open sends a ping inside that minute so quiet does not look like the other side has gone.
+A phone may send `{"t":"ping"}` at any time after welcome, and the computer answers `{"t":"pong"}`. When `n` is a string or a number it is echoed, so the phone can match the answer to the ping it sent. A session with no frame for 60 seconds still ends. A phone that keeps one session open sends a ping inside that minute so quiet does not look like the other side has gone. **Zone for iPhone 1.0.7 never sends a ping**: each of its sessions runs from `hello` to `bye` and closes, and its decoder does not know `pong`, so a phone build that starts to ping has to learn `pong` in the same change.
 
 A phone has one session. Dialing again (waking, changing networks, Sync now) replaces the session already open from that phone: the earlier one ends, the new one is welcomed, and anything the earlier one had not acknowledged stays pending on the phone. Sending it again is harmless. A different phone is not affected. Three phones can stay connected at once, including while each of them is handing a new dial over the session it replaces. `busy` is only when other phones already hold every session.
 
@@ -133,13 +156,23 @@ Rules:
 
 ### When the phone syncs
 
-On pairing (everything), a few seconds after any dictation, note or meeting is saved or changed (debounced), whenever Zone comes to the foreground, and on a manual "Sync now". If the computer is unreachable the items simply stay pending for the next attempt.
+On pairing (everything), a few seconds after any dictation, note or meeting is saved or changed (debounced), whenever Zone comes to the foreground, at once for a clip, and on a manual "Sync now". If the computer is unreachable the items simply stay pending for the next attempt.
+
+A computer that does not answer is tried less often as time passes, so a laptop that is off does not keep the phone's radio busy: freely for the first two minutes, then at most once a minute until ten minutes have passed, once every five minutes for the rest of the first hour, and once every fifteen after that. Anything the person asks for (a clip, Sync now, pairing) is tried at once.
+
+### The phone's switches for one computer
+
+Each paired computer has two switches on the phone. Neither is told to the computer: it sees only what they do to what arrives.
+
+- **Send to this computer.** Off: the phone opens no session with this computer at all, clips included. It goes on recording what changed and what was deleted, and sends that when the switch is turned on again. A Flash still works while it is off, because the person starts it.
+- **Keep what I delete here.** On: the phone never sends this computer a deletion and never sends it `reconcile`, so the computer keeps its copy of what the person deletes on the phone. Which deletions a computer is spared is fixed when the item is deleted (the computers whose switch was on then, and any whose switch is turned on while the deletion is still waiting); turning the switch off later does not send them after all.
 
 ## Carrier 2: Flash
 
 For networks that block everything, and for the fun of it. The phone shows a rapid sequence of QR codes; the computer's camera reads them through the local page `zone open` serves (the browser's camera API works on `http://127.0.0.1`). No network is involved at any point.
 
-- Payload: raw DEFLATE (RFC 1951, no zlib or gzip header; this is what Apple's `COMPRESSION_ZLIB` and `NSData.compressed(using: .zlib)` produce) of the UTF-8 JSON `{"t":"flash","v":1,"phone":{...same as hello...},"check":{...},"items":[...]}`, then sealed with ChaCha20-Poly1305 using the 32-byte flash key, as `nonce(12) || ciphertext || tag(16)`.
+- Payload: raw DEFLATE (RFC 1951, no zlib or gzip header; this is what Apple's `COMPRESSION_ZLIB` and `NSData.compressed(using: .zlib)` produce) of the UTF-8 JSON `{"t":"flash","v":1,"phone":{...same as hello...},"sealed_at":1794800001.5,"check":{...},"items":[...]}`, then sealed with ChaCha20-Poly1305 using the 32-byte flash key, as `nonce(12) || ciphertext || tag(16)`.
+- `sealed_at`, optional (Zone for iPhone 1.0.7 sends it; zone 0.1.4 and earlier ignore it): Unix seconds, when the phone made this flash. The receiver keeps any stored row whose `updated_at` is later than it and leaves that row as it is, so a flash that was made before an edit or a deletion, and read after Link delivered that change, does not put the older version back. A flash without it is merged as before.
 - `check`, optional (newer Zone builds for iPhone send it, earlier ones do not, so receivers must not require it; zone 0.1.0 ignores it): the phone's own summary of the items, `{"items":1764,"oldest":1741000000.25,"newest":1794800000.5,"digest":"<64 hex>"}`.
   - `items`: how many entries `items` has.
   - `oldest`, `newest`: the smallest and largest `created_at` among the entries that are not deletions. Left out when there are none.
@@ -264,7 +297,7 @@ That is where "green carries the most" comes from: a green with less contrast th
 
 `scripts/flash_reference.py` is the reference encoder and decoder. Both implementations must reproduce its vector: session `0x01020304`, payload byte `i` = `(i*7+3) mod 256` for 1280 bytes, `c` = 300, so `k` = 5. The chunk sets of frames 5 to 12 are `[1] [0,3] [1] [0,3,4] [1,2,4] [1] [1,2,3] [2,4]`, and the SHA-256 of frames 0 to 39 concatenated is `16e659e1a7b1a24735a6f04aeca9514d3ab1a59f285993c2b1e6e97a00c39b12`.
 
-The computer accepts a flash from a paired phone, or from a phone that has scanned a still-valid pairing code (the payload opens with that offer's flash key, which pairs the phone by its `phone.id`). Flash items are merged like Link items: the phone is the source of truth. That makes a flash only as current as the moment it was made, so a sender keeps it current while it is shown: the iPhone remakes its codes while the Flash screen is showing when something the shown flash carries is edited or deleted, a clip is removed, or a deletion is now kept on the computer. New items go in the next flash and do not restart the reading. Otherwise a flash made before an edit or a deletion that a Link sync then delivered would put the older version back. A known gap, not yet closed: if a Link sync delivers a deletion while an older flash is still being read, and the computer then finishes that older flash, the deleted item can come back on the computer. Clips in a flash are stored like any clip and never go on the computer's clipboard. A library that could not take an opened flash (busy) is tried again three seconds later while the phone still shows it; nothing of the failed try was kept (see Stored once).
+The computer accepts a flash from a paired phone, or from a phone that has scanned a still-valid pairing code (the payload opens with that offer's flash key, which pairs the phone by its `phone.id`). Flash items are merged like Link items: the phone is the source of truth. That makes a flash only as current as the moment it was made, so a sender keeps it current while it is shown: the iPhone remakes its codes while the Flash screen is showing when something the shown flash carries is edited or deleted, a clip is removed, or a deletion is now kept on the computer. New items go in the next flash and do not restart the reading. Otherwise a flash made before an edit or a deletion that a Link sync then delivered would put the older version back. The receiver guards the same case from its side with `sealed_at` (above): a deletion or an edit that Link delivers while an older flash is still being read carries a later `updated_at` than that flash's `sealed_at`, so finishing the flash leaves it alone. The gap that remains is a flash from a phone that sends no `sealed_at` (before Zone for iPhone 1.0.7) or a receiver that ignores it (zone 0.1.4 and earlier): there the deleted item can come back on the computer. Clips in a flash are stored like any clip and never go on the computer's clipboard. A library that could not take an opened flash (busy) is tried again three seconds later while the phone still shows it; nothing of the failed try was kept (see Stored once).
 
 A phone that paired by Flash has never shown the computer its iroh endpoint id. On its first Link connection it sends `pair` with the same secret, as after any scan. The computer accepts that secret once more, only from a `hello` whose `phone.id` is the one the flash carried, and from then on knows the phone by its endpoint id. Without `pair` that first connection is `refused not_paired`.
 
@@ -274,9 +307,17 @@ Zone can already keep a backup in any Files location (iCloud Drive, OneDrive, Dr
 
 ```json
 { "formatVersion": 1, "createdAt": <seconds since 2001-01-01 UTC>,
-  "notes": [ {"id","text","createdAt","editedAt"?} ],
+  "notes": [ {"id","text","createdAt","editedAt"?,"recordingID"?,"tags"?} ],
   "dictations": [ {"id","text","createdAt","updatedAt","audioSeconds","engine","source","status", ...} ],
   "meetings": [ {"id","title","createdAt","updatedAt","status","engine","segments","speakers", ...} ] }
 ```
 
 All dates in `library.json` are seconds since 2001-01-01 00:00:00 UTC (add 978307200 for Unix seconds). `zone import <path>` reads it once; `zone backup-folder <path>` makes the running daemon re-import whenever `library.json` changes. Imported items use the same ids as the phone, so the backup and the Link merge into one set of rows.
+
+A backup holds more than Link sends, and zone reads the text only: a note's `tags` and the backup's list of tags (`noteTags`) are not imported, and neither are voice prints or audio.
+
+Known differences between a meeting read from a backup and the same meeting sent by the phone (the backup reader is simpler than the phone's own rendering, and the two should be made to agree):
+
+- A speaker with no name is `Speaker N` by its position in the backup's list, where the phone uses the number it keeps for that voice. Two voices the person joined into one person are still two speakers here.
+- Segments are taken in the order of the file, empty ones included, and a meeting is imported whatever its `status`, so one with no words yet can appear.
+- A backup copy with the same `updated_at` as the phone's replaces it (the rule above is "greater than or equal"), which swaps the phone's rendering for this one.
