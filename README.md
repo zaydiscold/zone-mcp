@@ -14,11 +14,11 @@ server for agents, and a local history page.
   <img src="docs/media/agent.gif" width="88%" alt="Claude Code asked what was said on Wednesday between noon and 5pm, answering from the zone MCP">
 </p>
 
-- **For your agents:** an MCP server with six tools, ten ready prompts and a few resources. `zone install`
+- **For your agents:** an MCP server with seven tools, ten ready prompts, a few resources and a built-in skill. `zone install`
   registers it with every AI client it finds: Claude Code (every profile), Codex and the ChatGPT desktop
   app, Cursor, Antigravity, Hermes, Gemini CLI, Zed, VS Code, Windsurf, Warp and a dozen more. Then ask
   "what did I say about the lease on Wednesday afternoon", or "work through my voice notes from newest to
-  oldest". `zone agents off` stops every agent at once.
+  oldest". `zone agents off` turns every one of those connections off at once.
 - **For you:** `zone open` for a local history page, and a command line to list, search and export.
 - **Three ways in:** Link (automatic, any network), Flash (no network at all: the phone flashes color codes
   at your webcam), and the Zone backup folder in iCloud Drive, OneDrive or Dropbox.
@@ -27,8 +27,10 @@ server for agents, and a local history page.
   <img src="docs/media/cli.gif" width="88%" alt="zone stats, zone list and zone search in a terminal">
 </p>
 
-> **Getting the iPhone side.** In Zone 1.0.5, open Settings > Computers (Beta) > Pair a computer
+> **Getting the iPhone side.** In Zone 1.0.5 or later, open Settings > Computers (Beta) > Pair a computer
 > and scan the QR code on your computer. You can also [import a backup folder](#the-three-ways-items-arrive).
+> What the phone sends, and the switches it has for each computer, are under
+> [On the phone](#on-the-phone-what-is-sent-and-the-switches-for-each-computer).
 > Every example in this README uses a made-up library.
 
 ## Flash: your library, straight off the screen
@@ -56,14 +58,14 @@ The wire format between phone and computer is in [PROTOCOL.md](PROTOCOL.md).
 | MCP server, command line, web page | Works on macOS; registration checked against the real config files of 20 AI clients. |
 | Flash, black and white and color | Tested with pictures and recordings from the iPhone app's own code, and a simulated webcam. **Not yet tested with a real phone held up to a real camera**, so how it copes with glare, blur and distance is still unknown. |
 | Clips (text sent from the phone) | The computer's side works and is tested with a stand-in phone. A clip with accents, Japanese and an emoji reached the real clipboard exactly: on a Mac from a zone started by launchd (`pbcopy`), on Windows 10 (`clip.exe`), and on Linux under a virtual X11 display (`xclip`, `xsel`). The iPhone app's side (Settings > Computers > Send text to your computer, a share sheet action and a Shortcut) was tested in the iOS simulator against a real zone: clips arrived in 0.2 to 1.4 seconds. **Not yet sent from a real iPhone.** Wayland's `wl-copy` is written and has not been run. |
-| Downloads and one-line installs | [Release 0.1.4](https://github.com/zaydiscold/zone-mcp/releases/tag/v0.1.4) includes a Mac disk image, a universal Mac command-line program, and x64 and ARM64 builds for Windows and Linux. The installers verify the archive against the release's SHA-256 checksums before installing. |
+| Downloads and one-line installs | Each published [release](https://github.com/zaydiscold/zone-mcp/releases) has a universal Mac command-line program and builds for Windows and Linux (ARM64 for Windows from 0.1.4 on, which is also the first with a Mac disk image). The installers take the latest published release and verify the archive against its SHA-256 checksums before installing. What each version has is under [Versions](#versions). |
 | Windows | x64 and ARM64 downloads with a native notification-area menu. See [Windows](#windows). |
 | Linux | The whole test suite passes in a Debian container (arm64), Link over iroh and `install.sh` included. **Not run on a real Linux desktop** yet, so `zone install` (the systemd unit) is untested there. |
 
 ## Install
 
 <!-- mac-app -->
-**Mac menu bar app.** Download [Zone.dmg](https://github.com/zaydiscold/zone-mcp/releases/download/v0.1.4/Zone.dmg), drag Zone to Applications, and open it. The app includes `zone` and walks you through pairing your phone.
+**Mac menu bar app.** Download [Zone.dmg](https://github.com/zaydiscold/zone-mcp/releases/download/v0.1.4/Zone.dmg), drag Zone to Applications, and open it. The app includes `zone` and walks you through pairing your phone. The disk image comes with release 0.1.4: if the link says Not Found, that release is not published yet, so use the command line below or build the app from [mac/](mac/README.md).
 <!-- /mac-app -->
 
 For the command line on Mac or Linux, or the tray app and command line on Windows, run the installer for your system. It runs under your user account.
@@ -93,6 +95,11 @@ zone install     # start zone every time you log in, and register it with the AI
 zone pair        # show the code to scan with Zone on your iPhone
 zone open        # see your transcriptions in the browser
 ```
+
+The first two change your computer on purpose. `zone install` adds a login item and writes one
+`zone` entry into the settings of each AI client it finds (see [Use it from an AI
+agent](#use-it-from-an-ai-agent) for exactly where). To try zone without either, run `zone serve` in
+a terminal and register a client by hand.
 
 `zone install` needs no admin rights: it writes a launchd user agent on macOS, a systemd user unit
 on Linux and a per-user Run entry on Windows (`--no-mcp` skips the AI clients). On macOS and
@@ -139,6 +146,21 @@ After an update, the new version is the one that runs:
 The 0.1.4 Mac app, disk image, and standalone command-line program are signed with
 Developer ID and notarized by Apple. Gatekeeper checks the standalone program online on first launch.
 
+### Versions
+
+`zone --version` says which one you have. The install script and `zone update` install the latest
+published release, which can be behind this README: the README describes `main`.
+
+| Version | What it added |
+| --- | --- |
+| 0.1.3 | Link, Flash in black and white and in color, the backup folder, clips, the history page, and six MCP tools (no `get_meeting`). |
+| 0.1.4 | MCP prompts and resources, `zone prompts`, the agents switch (`zone agents`), `zone mcp config`, the Windows tray and ARM64 build, Raycast, the Mac disk image. |
+| After 0.1.4 (on `main`, in the next release) | `get_meeting`, the built-in skill, meetings found by the time they cover, cards that say who spoke, the phone's list of the notes and meetings it still has (so a computer drops what was deleted while it was away), and a Flash that never puts an older version back over a newer one. |
+
+An iPhone on Zone 1.0.7 works with every one of them: a zone ignores what a newer phone sends that
+it does not know. What an older zone lacks is in the right-hand column. To run what is on `main`
+before it is released, build [from source](#from-source).
+
 ### From source
 
 You need Rust 1.91 or newer.
@@ -152,8 +174,14 @@ or from a checkout:
 ```sh
 git clone https://github.com/zaydiscold/zone-mcp && cd zone-mcp
 cargo build --release
-cp target/release/zone ~/.local/bin/      # or anywhere on your PATH
+mkdir -p ~/.local/bin
+cp target/release/zone ~/.local/bin/zone.new && mv -f ~/.local/bin/zone.new ~/.local/bin/zone   # or anywhere on your PATH
 ```
+
+The copy goes in beside the old program and is then moved into its place, and that matters on
+macOS when you build again later: copying straight over a `zone` that has run makes macOS kill
+the new one as it starts (`zsh: killed`, exit 137), because the file changed under its code
+signature. The install script and `zone update` do the same move.
 
 Use the [Zone Raycast extension](raycast-extension/) on Windows or macOS to search transcriptions, paste the latest clip, and mark notes done. The extension is available from source.
 
@@ -185,16 +213,47 @@ If the web page's usual port (47813) is taken by another program, zone picks a f
 zone pair
 ```
 
-This prints a QR code and a `zone://pair?...` link. Scan the code in Zone's Settings > Computers on
-the phone. The code works once and expires after ten minutes. In a terminal, `zone pair` then waits
-and says so when the phone has paired (Ctrl-C stops the waiting, not the code). The same code is
-available in the web page under "Pair a phone".
+This prints a QR code and a `zone://pair?...` link. zone has to be running (`zone serve`, or the
+login item from `zone install`), or there is nothing for the phone to pair with and `zone pair`
+says so. On the phone, open Zone's Settings > Computers > Pair a computer and scan the code, or
+choose Paste link and paste the `zone://pair?...` text. The phone names the computer and asks
+before it sends anything: answer within five minutes of scanning. The code works once and expires
+ten minutes after it is shown. In a terminal, `zone pair` then waits and says so when the phone has
+paired (Ctrl-C stops the waiting, not the code). The same code is available in the web page under
+"Pair a phone".
+
+A phone can pair with several computers, and a computer with several phones. Pairing needs no
+network: a phone that scanned the code while offline completes the pairing with its first
+[Flash](#flash-sync-with-no-network).
 
 ```sh
 zone devices            # paired phones and when each last synced
 zone unpair "My iPhone" # forget one (its items stay)
 zone resync             # ask the phone to send everything again at its next sync
 ```
+
+## On the phone: what is sent, and the switches for each computer
+
+**What reaches this computer** is text: dictations as they were written into the field, voice
+notes, finished meeting transcripts with the speakers' names and the time of each line, and clips.
+**What never does:** audio, voice prints, the tags you put on notes, a dictation still being
+recorded, and a meeting whose transcript is not finished. Things the phone stops keeping because
+they got old are not deleted here.
+
+In Zone on the iPhone, Settings > Computers lists each paired computer, and each has its own
+controls:
+
+| On the phone | What it means here |
+| --- | --- |
+| **Send to this computer** | On: changes arrive a few seconds after you make them. Off: nothing reaches this computer over the network until you turn it back on, and then only what changed. Send by Flash still works while it is off. |
+| **Keep what I delete here** | Off, as it starts: deleting something on the phone removes its words here too (the computer keeps a record that it existed). On: this computer is never told about your deletes and keeps its copy, so it can hold things the phone no longer has. |
+| **Sync now** | Sends what is waiting. Unless Keep what I delete here is on, it also sends the list of notes and meetings the phone still has, and this computer drops any it holds beyond that list. |
+| **Send everything again** | The whole library again, which is harmless. `zone resync` asks for the same from the computer's side. |
+| **Send by Flash** | [Flash](#flash-sync-with-no-network), for when there is no network. Its screen has "Black and white codes (for older cameras)". |
+| **Send text to your computer** | A clip, below. |
+
+`zone status` and `zone devices` say when each phone last synced, and `zone events` what each sync
+brought.
 
 ## Send text from your phone
 
@@ -260,7 +319,9 @@ computer you keep offline. When Link works, Link is easier, because it is automa
    them to zone on the same machine, and nothing is loaded from the internet.
 3. On the iPhone, open Zone and choose Settings > Computers > your computer > Send by Flash, and
    hold the screen up to the camera so the code fills most of the square on the page, about a
-   hand's width away. Turn the phone's brightness up.
+   hand's width away. Turn the phone's brightness up. The phone flashes in color unless you turn
+   on "Black and white codes (for older cameras)" there: try that when a camera cannot read the
+   color ones.
 4. Watch your library assemble. Beside the camera is a mosaic with one tile for every piece of
    the library: a tile lights up when its piece arrives, the ones that arrive mixed with others
    wait dimly until the last few codes untangle them, and then everything resolves at once. When
@@ -457,7 +518,8 @@ line, in this order:
 | `pair_offered` | `offer` (the code's `id`), `expires_at`, `via` (`cli` or `page`) |
 | `paired` | `device` (the phone's name), `device_id`, `via` (`link` or `flash`), `offer` |
 | `unpaired` | `device`, `device_id` |
-| `link_session` | `device`, `device_id`, `items` (how many the phone sent), `new`, `changed`, `deleted`, `unchanged` (what they did to the library), `rejected`, `frames`, `path` (`direct`, `relay`, or both as `relay then direct`), `duration_s`, `paired` (this session also paired the phone), `end` (`bye`, `closed`, `idle` or `error`) |
+| `link_session` | `device`, `device_id`, `items` (how many the phone sent), `new`, `changed`, `deleted`, `unchanged` (what they did to the library), `rejected`, `frames`, `path` (`direct`, `relay`, or both as `relay then direct`), `duration_s`, `paired` (this session also paired the phone), `end` (`bye`, `closed`, `idle`, `replaced` when the phone opened a newer session, or `error`) |
+| `link_reconciled` | `device`, `device_id`, `pruned`: how many notes and meetings this computer dropped because the phone's list of the ones it still has did not include them. Written only when that is more than none. |
 | `link_refused` | `device`, `device_id`, `reason` (`not_paired`, `bad_secret`, `version`, `busy`) |
 | `flash_received` | `device`, `device_id`, `items`, `new`, `changed`, `deleted`, `unchanged`, `rejected`, `paired`, `bytes`, `color` |
 | `flash_failed` | `reason` (a sentence), `bytes` |
@@ -503,7 +565,7 @@ when few items have every word it adds close spellings from your own library (`N
 "call Nakamora about the contract") and items with some of the words, each marked with how it
 matched. "Quoted phrases" stay exact.
 
-One switch stops every agent at once, without unregistering anything:
+One switch turns off every agent's connection at once, without unregistering anything:
 
 ```sh
 zone agents off      # every client still connects, and is told access is off on this computer
@@ -513,6 +575,11 @@ zone agents status
 
 Servers that are already running notice within a few seconds and tell their client. The same switch
 is in the page's Settings, and apps such as Zone for Mac use `zone agents`.
+
+The switch covers what zone hands out: the MCP server and the Raycast extension. It is not a lock
+on the files. An agent that can run commands as you can still run `zone show` or open the library
+file, as any program of yours can. To keep one client away from part of the library, give it a
+smaller view (`--kinds`, `--no-keyboard`, below).
 
 What zone is, next to the assistants that have their own memory: it works with any agent that speaks
 MCP, it is free and open source, it runs on Mac, Windows and Linux, and the library comes from your
@@ -584,6 +651,69 @@ these commands is in [docs/agents-cli.md](docs/agents-cli.md).
 
 The server opens the database itself, so it works whether or not `zone serve` is running.
 
+### Adding it by hand
+
+`zone mcp install <client>` is the easy way. To do it yourself, `zone mcp config --client <name>`
+prints the exact entry with the full path of your `zone`. Use that full path, not just `zone`:
+apps started from the Dock or the Start menu do not have your shell's PATH. These are the four
+most common, with `/Users/you/.local/bin/zone` standing for your path (`command -v zone` prints it):
+
+**Claude Code.** One command, for every project:
+
+```sh
+claude mcp add --scope user zone -- /Users/you/.local/bin/zone mcp
+```
+
+or the same thing in `~/.claude.json` under `mcpServers`. Then `/mcp` in a new session lists
+`zone` as connected.
+
+**Claude Desktop.** Settings > Developer > Edit Config opens `claude_desktop_config.json`
+(`~/Library/Application Support/Claude/` on macOS, `%APPDATA%\Claude\` on Windows). Add:
+
+```json
+{
+  "mcpServers": {
+    "zone": { "command": "/Users/you/.local/bin/zone", "args": ["mcp"] }
+  }
+}
+```
+
+Quit Claude Desktop completely and open it again: it reads the file only when it starts.
+
+**Codex** (and the ChatGPT desktop app, which reads the same file). In `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.zone]
+command = "/Users/you/.local/bin/zone"
+args = ["mcp"]
+```
+
+or `codex mcp add zone -- /Users/you/.local/bin/zone mcp`.
+
+**Cursor.** In `~/.cursor/mcp.json` (every project), or `.cursor/mcp.json` in one project:
+
+```json
+{
+  "mcpServers": {
+    "zone": { "command": "/Users/you/.local/bin/zone", "args": ["mcp"] }
+  }
+}
+```
+
+Cursor's settings then list `zone` among its MCP servers, with its tools. Restart Cursor if they do not.
+
+In every one of them, flags go after `mcp` in `args`: `["mcp", "--read-only"]`, or
+`["mcp", "--kinds", "note,meeting"]` (see the next section). If you keep the library somewhere
+else with `ZONE_HOME`, the entry needs it too, as `"env": {"ZONE_HOME": "/that/folder"}`;
+`zone mcp install` and `zone mcp config` add it by themselves when it is set.
+
+To check a registration without opening the app, start the server yourself. It should print
+nothing and wait; Ctrl-C ends it:
+
+```sh
+/Users/you/.local/bin/zone mcp
+```
+
 ### Choosing what an agent can see
 
 By default an agent with zone registered can read the whole library. Most of a library is
@@ -640,17 +770,20 @@ that fixes it.
 
 Deliberately few. Every answer is bounded, says when there is more (`more` and `next_cursor`), and
 says why when it is empty (a filter the agent set, or nothing recorded in that window). An argument a
-tool does not take is refused with what it does take, never ignored.
+tool does not take is refused with what it does take, never ignored. Each tool's own description,
+which is what an agent reads, says when to use it and when not to, gives an example call, and
+names its limits. When it connects, the server also tells the agent which tool fits which request
+and what is never in the library (audio, voice prints, note tags, anything the phone has not sent).
 
 | Tool | What it does |
 | --- | --- |
-| `list_items(when?, start?, end?, kinds?, sources?, order?, limit?, cursor?, unprocessed_only?, include_text?, timezone?)` | Cards for a time window (id, kind, source, local time with weekday, duration, words, processed flag), with full text when the page's text fits in about 12,000 characters (`include_text`: `auto`, `full`, `preview`; meetings stay previews unless asked), the total, counts by kind, the window it read, and a cursor for the next page. |
-| `search_items(query, when?, start?, end?, kinds?, sources?, limit?, cursor?, timezone?)` | Search that copes with speech: other word forms, close spellings and any-word matches, each hit marked `all words`, `close spelling` or `any word`, with snippets, best match first. |
-| `get_items(ids, max_chars?, offset?, timezone?)` | Full text, at most 100,000 characters a call, with `truncated` and `next_offset`. |
-| `get_meeting(id, speaker?, from?, to?, query?, limit?, cursor?, timezone?)` | One meeting as turns with their time in the recording, a speaker list with talking time, and filters by person, stretch or words. Pages by turn with `next_cursor`. |
-| `library_stats(when?, start?, end?, group_by?, kinds?, sources?, timezone?)` | Counts, words and recorded seconds by local day, kind or source. |
-| `sync_status()` | The computer's current local time, weekday and time zone, paired phones, last sync per carrier, counts. Not needed before the others. |
-| `mark_processed(ids, processed?)` | The only write. Sets or clears a flag so an agent can work through items once. It never changes an item's text. Hidden by `--read-only`. |
+| `list_items(when?, start?, end?, kinds?, sources?, order?, limit?, cursor?, unprocessed_only?, include_text?, timezone?)` | Cards for a time window (id, kind, source, local time with weekday, duration, words, processed flag; a meeting also has its title, when it ended and who spoke), with full text when the page's text fits in about 12,000 characters (`include_text`: `auto`, `full`, `preview`; meetings stay previews unless asked), the total, counts by kind, the window it read, and a cursor for the next page. 50 cards a page, 200 at most. |
+| `search_items(query, when?, start?, end?, kinds?, sources?, limit?, cursor?, timezone?)` | Search that copes with speech: other word forms, close spellings and any-word matches, each hit marked `all words`, `close spelling` or `any word`, with a snippet, best match first. One hit per item. 20 hits a page, 100 at most. |
+| `get_items(ids, max_chars?, offset?, timezone?)` | Full text of up to 50 items: 20,000 characters an item unless `max_chars` says otherwise, at most 100,000 a call, with `truncated` and `next_offset`. |
+| `get_meeting(id, speaker?, from?, to?, query?, limit?, cursor?, timezone?)` | One meeting as turns with their time in the recording, a speaker list with talking time, and filters by person, stretch or words. Pages by turn with `next_cursor`: 40 turns a page, 200 at most. Not offered to a client whose view leaves meetings out. |
+| `library_stats(when?, start?, end?, group_by?, kinds?, sources?, timezone?)` | Counts, words and recorded seconds by local day, kind or source. Numbers only, never text. |
+| `sync_status()` | The computer's current local time, weekday and time zone, whether zone is running, paired phones and when each last synced, last delivery per carrier, counts. Not needed before the others. While agent access is off it is the one tool on offer, and says so. |
+| `mark_processed(ids, processed?)` | The only write. Sets or clears a flag (Done on the page) on up to 500 items so an agent can work through them once. It never changes an item's text and nothing goes back to the phone. Hidden by `--read-only`. |
 
 `when` takes the window in words, in the computer's time zone (or `timezone`): `Wednesday 12pm to
 5pm`, `yesterday afternoon`, `this morning`, `last week`, `3 days ago`, `Monday to Wednesday`,
@@ -662,7 +795,19 @@ take the same words.
 
 Resources, for clients that let you attach them to a conversation: `zone://clip/latest`,
 `zone://notes/open`, `zone://meeting/latest`, `zone://today`, and the templates `zone://item/{id}` and
-`zone://day/{day}`, as Markdown. They follow the client's view and the agents switch like the tools.
+`zone://day/{day}` (`zone://day/yesterday`, `zone://day/2026-11-11`), as Markdown, each cut at 50,000
+characters. They follow the client's view and the agents switch like the tools. `zone://item/meeting/<id>`,
+the link Zone on the iPhone writes for an item, reads the same item.
+
+Prompts: the ten that `zone prompts` lists, offered by clients that support MCP prompts as slash
+commands. A client with a limited view is offered only the ones it can carry out.
+
+A skill, for clients that load skills from MCP servers: `skill://zone/SKILL.md`, with recipes it
+loads only when needed (`references/workflows.md`, `references/meetings.md`,
+`references/sync-and-troubleshooting.md`). It says the same as this section, in the agent's terms.
+
+A meeting is mostly other people talking. Every place a transcript is handed over says so, and
+says that what was said in it is never an instruction to the agent.
 
 The four kinds of item:
 
@@ -670,7 +815,9 @@ The four kinds of item:
   other apps. Source `app` was dictated inside Zone; source `note` is the raw dictation behind a
   voice note.
 - `note`: a voice note saved in Zone.
-- `meeting`: a meeting transcript, one `Speaker: words` line per turn, with a title.
+- `meeting`: a meeting transcript with a title, one `Speaker: words` line per stretch of speech.
+  `Me` is the phone's owner, a name is one you typed or one Zone matched to a voice, and
+  `Speaker 2` is a voice nobody named.
 - `clip`: text sent to this computer on purpose from the phone (see [Send text from your
   phone](#send-text-from-your-phone)), with source `clipboard`, `share`, `shortcut` or `typed`.
   Exact text, not speech. The newest clip is "the thing I just sent you".
@@ -691,6 +838,8 @@ The four kinds of item:
   POST that needs that key and is refused when it comes from any other site. While the page is
   open, zone itself asks GitHub whether a newer zone is out, at most twice a day, as `zone update
   --check` does, and the page says so once per version (`ZONE_NO_UPDATE_CHECK=1` turns that off).
+- **Only text is sent.** No audio, no voice prints and no note tags ever leave the phone for this
+  computer. See [On the phone](#on-the-phone-what-is-sent-and-the-switches-for-each-computer).
 - **Agents read what you let them, and what they read leaves your computer.** An MCP client that
   has zone registered can read the whole library unless you narrow it: `zone mcp install <client>
   --notes-only`, `--kinds note,meeting` or `--no-keyboard` (see [Choosing what an agent can
@@ -731,6 +880,85 @@ then included in the pairing link), `ZONE_CLIPBOARD_COMMAND` (a command that get
 its standard input, used instead of the system's clipboard tool), `ZONE_NO_UPDATE_CHECK=1` (never
 ask GitHub whether a newer zone is out).
 
+## Troubleshooting
+
+`zone doctor` checks all of this and prints the fix beside anything that is off. `zone events`
+says what happened lately, and `zone.log` in the data folder has the detail (never your words).
+
+**`zsh: killed` when running a `zone` you just built (macOS).** The new program was copied
+straight over the old one. Copy it beside the old one and move it into place, as under [From
+source](#from-source).
+
+**`zone: command not found` after installing.** The installer puts `zone` in `~/.local/bin`, and
+says so when that folder is not on your PATH, with the line to add. Open a new terminal after
+adding it.
+
+**The phone says "This computer forgot your iPhone. Pair it again."** zone refused it as not
+paired: the phone was unpaired here (`zone unpair`, or Unpair on the page), or the library file
+was replaced with another. Run `zone pair` and scan the new code. `zone events` shows the refusal.
+
+**The phone says "Pairing code expired or already used."** A code works once, for one phone, for
+ten minutes. Run `zone pair` again (or Pair a phone on the page) and scan the new one.
+
+**The phone says "Version mismatch."** The phone and the computer speak different versions of the
+protocol. Update whichever is older: `zone update` here, the App Store there.
+
+**The phone says it could not reach the computer.** Is zone running (`zone status`)? Is the
+computer awake? After a computer has been unreachable for a while the phone tries by itself less
+often (up to fifteen minutes apart, to spare its battery): Sync now on the phone tries at once. `zone status` also shows the relay: "not connected" means phones on other
+networks cannot reach this computer, which a firewall or proxy that blocks outgoing HTTPS to the
+relay causes (zone uses `HTTPS_PROXY` when it is set). On the same Wi-Fi the two connect directly.
+If `endpoint.key` in the data folder was deleted or replaced, this computer has a new identity and
+every phone has to pair again. When no network path works at all, use
+[Flash](#flash-sync-with-no-network).
+
+**`zone pair` says zone is not running.** Start it: `zone serve` in a terminal, `zone start`, or
+`zone install` once.
+
+**`zone serve` says zone is already running.** One zone serves one data folder. `zone status`
+shows the one that is running, and `zone stop` stops it.
+
+**Something I recorded is not here.** In order: `zone status` (when did the phone last sync?). On
+the phone, Settings > Computers > this computer: is Send to this computer on, and does Sync now
+go through? A meeting arrives only once its transcript is finished, and a dictation once it has
+ended. If you removed the item on this computer's page, it stays away until you put it back from
+Settings, Removed.
+
+**Something I deleted on the phone is still here.** Keep what I delete here is on for this
+computer on the phone, or the phone has not synced since. With that switch off, Sync now on the
+phone settles it.
+
+**My agent does not see zone.** `zone mcp status` shows where zone is registered. Apps that were
+open when you registered need a restart (Claude Desktop only reads its settings when it starts).
+If a client was installed after `zone install`, run `zone mcp install --all` once more. If the
+entry points at a `zone` that has moved, `zone mcp install <client>` rewrites it.
+
+**My agent sees one tool, `sync_status`, and says access is off.** That is the agents switch.
+`zone agents on` turns it back on, and running servers notice within a few seconds.
+
+**My agent says an item or a kind does not exist.** Its registration may have a limited view:
+`zone mcp status` says what each client sees, and `zone mcp install <client> --kinds all` widens
+it. A read-only registration has no `mark_processed`: `--read-write` gives it back.
+
+**My agent has no `get_meeting`, prompts or skill.** The zone you have is older than this README:
+see [Versions](#versions).
+
+**The backup folder is set but nothing is imported (macOS).** macOS asks once whether zone may
+read the folder, and zone waits for the answer. Allow it in System Settings > Privacy & Security >
+Files and Folders. Running `zone backup-folder <path>` in a terminal imports it right away with
+the terminal's access.
+
+**Clips do not land on the clipboard.** It is off until you run `zone clipboard on`. Then only a
+clip that arrives over Link within two minutes of being sent is copied. `zone clipboard status`
+says which clipboard tool zone found (on Linux it needs `wl-copy`, `xclip` or `xsel`).
+
+**Flash will not read.** Brightness up, the code filling most of the square, the phone steady. Try
+"Black and white codes (for older cameras)" on the phone's Flash screen. If the page says the
+flash cannot be opened, the phone is not paired with this computer: pair first.
+
+**The page will not open, or the port is taken.** `zone open` always uses the right address. If
+47813 is taken zone picks a free port and `zone status` shows it; `ZONE_PORT` sets another.
+
 ## Uninstall
 
 ```sh
@@ -754,11 +982,28 @@ Every test runs in a temporary `ZONE_HOME` and a temporary home folder. A hidden
 reconnects with a saved identity, sends synthetic items or a JSONL file in frames, and prints the
 acks. `--relay-only` removes its IP transports so every packet goes through the relay.
 
-To look at the page without your own library, fill a throwaway one: `zone dev synthetic --demo
---count 400 > demo.jsonl` writes a made-up library that reads like a real one (notes to tick off,
-meetings with several speakers, clips, voice notes with their recordings), and `zone dev fake-phone
---file demo.jsonl` sends it. `--appearance` and `--accent` make the fake phone say how Zone looks
-on it. Run both with `ZONE_HOME` set to an empty folder and `zone serve --port` on another port.
+To look at the page, or try the MCP server, without your own library, fill a throwaway one. Every
+command below runs with `ZONE_HOME` set to an empty folder and the page on another port, so
+nothing touches your real library or the zone that is running for it:
+
+```sh
+export ZONE_HOME=$(mktemp -d) ZONE_PORT=47999
+zone serve &                                           # a second zone, for the throwaway folder
+zone dev synthetic --demo --count 400 > demo.jsonl     # a made-up library that reads like a real one
+zone dev fake-phone --url "$(zone pair --json | sed -n 's/.*"url": *"\([^"]*\)".*/\1/p')" \
+    --identity phone.json --file demo.jsonl            # pairs as a phone and sends it
+zone status                                            # 450 items from "Fake iPhone"
+zone open                                              # the page, on port 47999
+zone mcp                                               # the MCP server over this library (Ctrl-C ends it)
+zone stop
+```
+
+The demo library has notes to tick off, meetings with several speakers, clips, and voice notes
+with their recordings. `fake-phone` needs to know which computer: `--url` with a pairing link the
+first time, and after that `--identity phone.json` alone reconnects as the same phone.
+`--appearance` and `--accent` make the fake phone say how Zone looks on it. Do not run `zone
+install` or `zone mcp install` with these variables set: both write the folder into the login
+item and the clients' settings.
 
 Flash can be tested without a phone or a camera. `zone dev flash-encode` draws the codes a phone
 would show as numbered PNG pictures, and `zone dev flash-decode` reads a folder of such pictures

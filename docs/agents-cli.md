@@ -13,6 +13,11 @@ could not (an unknown prompt or client, a library that cannot be opened).
 One switch for every agent on this computer. It is on until the person turns it off, so a
 library from before the switch existed behaves exactly as it did.
 
+It covers what zone hands to agents: every `zone mcp` server, and the Raycast extension. It is not
+a lock on the library file or on the other `zone` commands: a program that runs commands as the
+person, an agent with a shell included, can still run `zone show` or read `zone.db`. A smaller
+view for one client is `zone mcp install <client> --kinds ...`.
+
 ```sh
 zone agents off            # every agent stops reading the library
 zone agents on             # agents may use it again, each within the view it was registered with
@@ -56,8 +61,9 @@ completes the handshake, so the client does not show a broken server. Then:
   `{"agent_access": "off", "message": "<the sentence below>"}`.
 - Calling any other tool, including one the client remembered from before, returns a tool result
   with `isError: true` and the sentence as its text.
-- `prompts/list`, `resources/list` and `resources/templates/list` are empty. `prompts/get` and
-  `resources/read` return a JSON-RPC error (`-32600`) whose message is the sentence.
+- `prompts/list`, `resources/list`, `resources/templates/list` and `skills/list` are empty.
+  `prompts/get`, `resources/read` (the skill's files included) and `skills/get` return a JSON-RPC
+  error (`-32600`) whose message is the sentence.
 - The `instructions` of a server started while it is off are the sentence.
 
 The sentence:
