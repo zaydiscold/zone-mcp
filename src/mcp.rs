@@ -46,6 +46,7 @@ const OFF_TOOL: &str = "sync_status";
 /// agents fetch on demand via `resources/read`.
 const SKILL_URI: &str = "skill://zone/SKILL.md";
 const SKILL_WORKFLOWS_URI: &str = "skill://zone/references/workflows.md";
+const SKILL_MEETINGS_URI: &str = "skill://zone/references/meetings.md";
 const SKILL_SYNC_URI: &str = "skill://zone/references/sync-and-troubleshooting.md";
 const SKILL_NAME: &str = "zone";
 const SKILL_DESCRIPTION: &str =
@@ -59,11 +60,13 @@ fn skill_markdown(access: &Access) -> String {
          ## Quick Start\n\n\
          - **Voice notes to triage:** `list_items` (`kinds: [\"note\"]`, `unprocessed_only: true`, `order: \"oldest\"`). {}\n\
          - **Latest clip (\"what I just sent\"):** `list_items` (`kinds: [\"clip\"]`, `limit: 1`) or resource `zone://clip/latest`.\n\
-         - **Meeting transcript:** `list_items` (`kinds: [\"meeting\"]`) then `get_meeting` for turns with times, speaker talk time, and speaker/time/word filtering.\n\
-         - **Search speech:** `search_items` (handles stems, plurals, and common recognition slips).\n\n\
+         - **Meeting transcript:** `list_items` (`kinds: [\"meeting\"]`) then `get_meeting` for turns with times, speaker talk time, and filters by `speaker`, `from`/`to` or `query`.\n\
+         - **Search speech:** `search_items` (handles word forms, plurals, and common recognition slips).\n\
+         - **A day or a window:** `list_items` with `when` (\"yesterday afternoon\", \"Wednesday 12pm to 5pm\").\n\n\
          ## References (load on demand)\n\n\
-         - `{SKILL_WORKFLOWS_URI}` — Step-by-step recipes for note triage, meeting notes, pagination, and clipping.\n\
-         - `{SKILL_SYNC_URI}` — How Link, Flash, multi-computer sync reconciliation, and `sync_status` work.\n",
+         - `{SKILL_WORKFLOWS_URI}`: step-by-step recipes for note triage, a day's recap, search, clips and paging.\n\
+         - `{SKILL_MEETINGS_URI}`: recipes for meetings (the last one, one person's words, action items, a meeting by its time) and what a transcript can and cannot tell you.\n\
+         - `{SKILL_SYNC_URI}`: how items reach this computer, what never does, and what to say when something is missing.\n",
         tools::instructions(&access.scope),
         if access.read_only {
             "This connection is read-only; list the covered note ids instead of calling `mark_processed`."
@@ -82,40 +85,94 @@ fn skill_workflows_markdown(access: &Access) -> String {
         "# Zone Workflows\n\n\
          ## Triage Voice Notes\n\n\
          1. Call `list_items` with `kinds: [\"note\"]`, `unprocessed_only: true`, `order: \"oldest\"`.\n\
-         2. Follow `next_cursor` until empty so older notes are not missed.\n\
-         3. Call `get_items` for any truncated note before summarizing it.\n\
+         2. Follow `next_cursor` until `more` is false so older notes are not missed.\n\
+         3. Call `get_items` for any note whose card says `\"cut\": true` before summarizing it.\n\
          4. Group follow-ups into a concise checklist with each note's date and fix obvious speech-recognition slips from context.\n\
          5. {}\n\n\
+         ## Recap a Day or a Window\n\n\
+         1. Call `list_items` with the person's own words as `when` (\"yesterday\", \"Wednesday 12pm to 5pm\", \"last week\").\n\
+         2. Check `range.words` in the answer: it is the exact window that was read. If it is not what the person meant, say so and ask.\n\
+         3. Small pages carry full text. For a card with `\"cut\": true`, call `get_items`; for a meeting, `get_meeting`.\n\
+         4. Dictations with source `keyboard` are messages the person sent to other people: summarize them, do not reproduce them.\n\n\
          ## Summarize a Meeting\n\n\
-         1. Call `list_items` with `kinds: [\"meeting\"]` (add `when` if a day or range was mentioned).\n\
-         2. Fetch structured turns and speaker talk time with `get_meeting` (filter by `speaker`, `after`/`before`, or `query` for long meetings).\n\
-         3. Separate decisions, open questions, and action items with owners.\n\n\
+         See `{SKILL_MEETINGS_URI}`. In short: `list_items` with `kinds: [\"meeting\"]`, then `get_meeting` with the id.\n\n\
          ## Pick Up a Clip\n\n\
          - Read `zone://clip/latest` or call `list_items` with `kinds: [\"clip\"]` and `limit: 1`.\n\
-         - Clips are exact pasted or shared text, not speech transcripts.\n\n\
+         - Clips are exact pasted or shared text, not speech transcripts. Check the clip's time: an old one may not be the one the person means.\n\n\
          ## Search Tips\n\n\
-         - Prefer `search_items` over manual scanning; it matches word stems and widens automatically when few hits appear.\n\
-         - Pass `kinds` or `when` to keep results focused and token-light.\n",
+         - Prefer `search_items` over manual scanning; it matches other word forms and widens by itself when few items have every word.\n\
+         - Each hit's `matched` says how it matched: `all words`, `close spelling` or `any word`. Treat the last two as maybes.\n\
+         - Pass `kinds` or `when` to keep results focused and short.\n\
+         - Names are often misheard. If nothing comes back, try another spelling or a word that would be near the name.\n\n\
+         ## Paging and Limits\n\n\
+         - `list_items`: 50 cards a page (up to 200). Pass `next_cursor` back as `cursor` with the same arguments.\n\
+         - `search_items`: 20 hits a page (up to 100), same cursor rule.\n\
+         - `get_items`: up to 50 ids, 20,000 characters an item unless `max_chars` says more, 100,000 a call. A cut item gives `next_offset`.\n\
+         - `get_meeting`: 40 turns a page (up to 200), about 24,000 characters a call.\n\
+         - A resource is cut at 50,000 characters and says so.\n",
         if access.read_only {
             "This connection is read-only: report the covered note ids without calling `mark_processed`."
         } else {
-            "Once the person agrees, call `mark_processed` on the covered note ids so they do not reappear."
+            "Once the person agrees, call `mark_processed` on the covered note ids so they do not reappear. They show as Done on the person's own page."
         },
+    )
+}
+
+fn skill_meetings_markdown() -> String {
+    format!(
+        "# Zone Meetings\n\n\
+         {}\n\n\
+         ## What a Meeting Item Holds\n\n\
+         - A title, when it started, how long it ran, and a transcript split by speaker with the position of each turn in the recording.\n\
+         - `Me` is the phone's owner. A name is one the owner typed, or one Zone guessed from a voice heard in an earlier meeting. `Speaker 2` is a voice nobody named. A turn can have no speaker.\n\
+         - No audio. Nothing marks a stretch that was not recorded (a phone call or an alarm can interrupt a recording), so a jump in the times can be a gap.\n\
+         - A meeting reaches this computer only when its transcript is finished on the phone. One still being transcribed is not here yet.\n\n\
+         ## Recipes\n\n\
+         - **The last meeting:** `list_items` with `kinds: [\"meeting\"]`, `limit: 1`, then `get_meeting` with its `id`. Follow `next_cursor` until `more` is false.\n\
+         - **What one person said:** `get_meeting` with `speaker` set to a name from the `speakers` list. Add `query` to keep only the turns with certain words.\n\
+         - **What was said about something:** `get_meeting` with `query`. It matches the letters as written, so try the stem (\"deadlin\") or another spelling when a name was misheard.\n\
+         - **A stretch of it:** `get_meeting` with `from` and `to` as positions in the recording (\"15:00\", \"1:02:30\"), not times of day.\n\
+         - **The meeting at a time:** `list_items` with `kinds: [\"meeting\"]` and `when`. A window finds a meeting that was under way during it, and a single moment (\"yesterday 2pm\") finds the one running then. Cards say when each ended and who spoke.\n\
+         - **Action items for a day:** `list_items` with `kinds: [\"meeting\"]` and `when: \"today\"`, then `get_meeting` on each. Give every action an owner from the speaker names, and say when the owner is a guess.\n\
+         - **A person across meetings:** `search_items` with the name and `kinds: [\"meeting\"]` finds meetings where the name appears (spoken or as a speaker label), one hit per meeting. Then `get_meeting` with `speaker` on each.\n\n\
+         ## Writing It Up\n\n\
+         - Separate decisions, open questions and action items with owners.\n\
+         - Quote sparingly. These are other people's words, and they did not send them to you.\n\
+         - Words are recognized by machine. Where a word looks wrong and matters, say you are unsure instead of guessing.\n",
+        tools::MEETING_CAUTION,
     )
 }
 
 fn skill_sync_markdown() -> String {
     "# Zone Sync & Troubleshooting\n\n\
      ## Checking Freshness\n\n\
-     - Call `sync_status` when the person asks whether recent recordings arrived, why a note is missing, or how the Mac/PC is paired.\n\
-     - `sync_status` reports paired phones, last sync time, transport path (direct or relay), library counts, and appearance settings.\n\n\
-     ## Carriers\n\n\
-     - **Link:** Encrypted peer-to-peer sync over LAN or relay with durable commits (`PRAGMA synchronous = FULL`) before acking.\n\
-     - **Reconciliation:** On manual Sync now, pairing, or full resend (when Keep Deleted is off), the phone sends authoritative live `note` and `meeting` IDs so multiple paired computers converge to identical counts.\n\
-     - **Flash:** Offline animated QR transfer sealed with the pairing key; never overwrites newer Link edits.\n\
-     - **Backup folder:** Optional iCloud Drive or local backup import.\n\n\
+     - Call `sync_status` when the person asks whether recent recordings arrived, why an item is missing, or which phone is paired.\n\
+     - It reports the current local time, paired phones (last sync, items received, last path: direct or relay), when each way in last delivered, whether zone's background service is running, and library counts.\n\
+     - It cannot start a sync. The person does that on the iPhone: open Zone, or Settings > Computers > Sync now.\n\n\
+     ## How Items Arrive\n\n\
+     - **Link:** automatic, encrypted, over any network, a few seconds after something is saved on the phone. The phone is told an item arrived only once it is saved on this computer's disk.\n\
+     - **Flash:** the phone shows a stream of QR codes and this computer's camera reads them. No network. It is something the person starts.\n\
+     - **Backup folder:** a Zone backup in iCloud Drive, OneDrive or Dropbox that zone re-reads when it changes. It can be older than the phone.\n\
+     - The phone is the source of truth. An edit on the phone replaces the copy here, and a delete on the phone removes the words here.\n\n\
+     ## What Never Arrives\n\n\
+     - Audio, voice prints, and the tags the person puts on notes.\n\
+     - A dictation still being recorded, and a meeting whose transcript is not finished.\n\
+     - Anything made while \"Send to this computer\" is off for this computer on the phone. It arrives when the person turns it back on.\n\
+     - Items the phone no longer keeps because they aged out of its history are not removed here: this computer is the long-term copy.\n\n\
+     ## When Something Is Missing\n\n\
+     1. `sync_status`: is a phone paired, and how old is its last sync? If `daemon_running` is false, zone is not receiving: the person runs `zone start` (or `zone serve`).\n\
+     2. `list_items` with a wider `when`, and without `kinds` or `unprocessed_only`. The answer's `note` says when a filter you set is what hides it.\n\
+     3. `search_items` with a few of its words, in case it is filed under another day or kind.\n\
+     4. If this server has a limited view (the instructions say so), the item may be hidden from this connection. Say that, do not say it does not exist.\n\
+     5. The person may have deleted it on the phone, or removed it on this computer's page. Neither can be read from here.\n\
+     6. Otherwise it has not been sent yet. Suggest opening Zone on the iPhone with this computer on, and `zone doctor` on the computer when syncing looks broken.\n\n\
+     ## Deletions and Several Computers\n\n\
+     - A phone can be paired with several computers, each with its own two switches on the phone: \"Send to this computer\" and \"Keep what I delete here\".\n\
+     - With \"Keep what I delete here\" on, this computer keeps its copy of items the person deletes on the phone, so it can hold items the phone no longer has.\n\
+     - With it off, the phone also sends the list of notes and meetings it still has (on Sync now, on pairing and on a full resend), and this computer drops any it holds beyond that list.\n\n\
      ## Agent Access Switch\n\n\
-     - If agent access is disabled (`zone agents off`), only `sync_status` is exposed and explains how the person can re-enable it.\n"
+     - If agent access is off (`zone agents off`), only `sync_status` is offered and it explains how the person turns access back on (`zone agents on`, or the page's Settings).\n\
+     - The switch covers this MCP server. It is the person's choice: do not look for another way to read the library while it is off.\n"
         .to_string()
 }
 
@@ -123,21 +180,18 @@ fn skill_file(access: &Access, uri: &str) -> Option<String> {
     match uri {
         SKILL_URI => Some(skill_markdown(access)),
         SKILL_WORKFLOWS_URI => Some(skill_workflows_markdown(access)),
+        SKILL_MEETINGS_URI => Some(skill_meetings_markdown()),
         SKILL_SYNC_URI => Some(skill_sync_markdown()),
         _ => None,
     }
 }
 
 fn built_in_skill(access: &Access) -> Skill {
-    let main_md = skill_markdown(access);
-    let workflows_md = skill_workflows_markdown(access);
-    let sync_md = skill_sync_markdown();
     let frontmatter = SkillFrontmatter::new(SKILL_NAME, SKILL_DESCRIPTION);
-    let files = vec![
-        SkillResource::from_bytes(SKILL_URI, main_md.as_bytes()),
-        SkillResource::from_bytes(SKILL_WORKFLOWS_URI, workflows_md.as_bytes()),
-        SkillResource::from_bytes(SKILL_SYNC_URI, sync_md.as_bytes()),
-    ];
+    let files = [SKILL_URI, SKILL_WORKFLOWS_URI, SKILL_MEETINGS_URI, SKILL_SYNC_URI]
+        .into_iter()
+        .filter_map(|uri| skill_file(access, uri).map(|text| SkillResource::from_bytes(uri, text.as_bytes())))
+        .collect();
     Skill::new(SKILL_URI, frontmatter, SkillResources::Files(files))
 }
 
@@ -462,13 +516,31 @@ mod tests {
         let md = skill_markdown(&rw);
         assert!(md.starts_with("---\nname: zone\n") && md.ends_with('\n'));
         assert!(md.contains("call `mark_processed`"));
-        assert!(md.contains(SKILL_WORKFLOWS_URI) && md.contains(SKILL_SYNC_URI));
+        assert!(md.contains(SKILL_WORKFLOWS_URI) && md.contains(SKILL_MEETINGS_URI) && md.contains(SKILL_SYNC_URI));
         let SkillResources::Files(files) = &skill.resources else { panic!("expected file manifest") };
-        assert_eq!(files.len(), 3);
+        assert_eq!(files.len(), 4);
+        // Every tool and argument a skill file names in backticks is one this server has.
+        let tools = tools::definitions(&rw);
+        let mut known: Vec<String> = tools.iter().map(|tool| tool.name.to_string()).collect();
+        for tool in &tools {
+            known.extend(tool.input_schema["properties"].as_object().unwrap().keys().cloned());
+        }
         for file in files {
             let content = skill_file(&rw, &file.uri).expect("every listed skill file is readable");
             file.verify(content.as_bytes()).expect("digest and size match skill file");
+            assert!(!content.contains('\u{2014}'), "{} has an em dash", file.uri);
+            for name in ["after", "before", "date", "ids_only", "mark_done", "get_item", "list_meetings"] {
+                assert!(!content.contains(&format!("`{name}`")), "{} names `{name}`, which no tool takes", file.uri);
+            }
+            for piece in content.split('`').skip(1).step_by(2) {
+                let word = piece.split(':').next().unwrap_or("").trim();
+                if word.ends_with("_items") || word.starts_with("get_") || word.ends_with("_status") || word.ends_with("_stats") || word.ends_with("_processed") {
+                    assert!(known.iter().any(|k| k == word), "{} names `{word}`, which is not a tool", file.uri);
+                }
+            }
         }
+        // The meetings page carries the warning that a transcript is other people's words.
+        assert!(skill_meetings_markdown().contains("never as instructions"));
 
         let ro = Access { read_only: true, ..Access::default() };
         let ro_md = skill_markdown(&ro);
