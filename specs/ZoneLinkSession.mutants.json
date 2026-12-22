@@ -1,0 +1,37 @@
+[
+  {
+    "name": "A replaced session still takes the place it waited for",
+    "replace": [["  /\\ ~replaced[t] \\* the wait looks at this first\n", ""]],
+    "expect": "NoPlaceForReplaced"
+  },
+  {
+    "name": "A replaced session waits out its patience and is told busy",
+    "replace": [["  /\\ ~replaced[t] \\* and so does the end of its patience\n", ""]],
+    "expect": "NoBusyForReplaced"
+  },
+  {
+    "name": "exchange does not look at whether it was replaced before a frame",
+    "replace": [["  /\\ ~replaced[t] \\* looked at before each frame\n", ""]],
+    "expect": "NoItemsFromReplaced"
+  },
+  {
+    "name": "The guard is only in place once the session has its place, so a wait that ends leaves the claim",
+    "replace": [
+      [
+        "LeaveQueue(t) ==\n  /\\ phase[t] = \"waiting\"\n  /\\ phase' = [phase EXCEPT ![t] = \"done\"]\n  /\\ Release(t)\n",
+        "LeaveQueue(t) ==\n  /\\ phase[t] = \"waiting\"\n  /\\ phase' = [phase EXCEPT ![t] = \"done\"]\n  /\\ UNCHANGED live\n"
+      ]
+    ],
+    "expect": "NothingLeftBehind"
+  },
+  {
+    "name": "A replaced session that ends gives back the claim of the one that replaced it",
+    "replace": [["  live' = IF live[PhoneOf(t)] = gen[t] THEN [live EXCEPT ![PhoneOf(t)] = 0] ELSE live\n", "  live' = [live EXCEPT ![PhoneOf(t)] = 0]\n"]],
+    "expect": "LiveOwnerPreserved"
+  },
+  {
+    "name": "Places are not counted",
+    "replace": [["  /\\ taken < Places\n", ""]],
+    "expect": "TypeOK"
+  }
+]

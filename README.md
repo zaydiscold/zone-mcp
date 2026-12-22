@@ -518,6 +518,7 @@ line, in this order:
 | `pair_offered` | `offer` (the code's `id`), `expires_at`, `via` (`cli` or `page`) |
 | `paired` | `device` (the phone's name), `device_id`, `via` (`link` or `flash`), `offer` |
 | `unpaired` | `device`, `device_id` |
+| `link_receiving` | `device`, `device_id`. The phone is in the middle of a long send. Written from its second batch of items on, about every 4 seconds until it stops, so a short sync has none. `link_session` follows when it is over. |
 | `link_session` | `device`, `device_id`, `items` (how many the phone sent), `new`, `changed`, `deleted`, `unchanged` (what they did to the library), `rejected`, `frames`, `path` (`direct`, `relay`, or both as `relay then direct`), `duration_s`, `paired` (this session also paired the phone), `end` (`bye`, `closed`, `idle`, `replaced` when the phone opened a newer session, or `error`) |
 | `link_reconciled` | `device`, `device_id`, `pruned`: how many notes and meetings this computer dropped because the phone's list of the ones it still has did not include them. Written only when that is more than none. |
 | `link_refused` | `device`, `device_id`, `reason` (`not_paired`, `bad_secret`, `version`, `busy`) |
@@ -532,8 +533,8 @@ line, in this order:
 {"seq":5,"at":1794772842.9,"time":"2026-11-15T12:00:42-08:00","event":"link_session","device":"My iPhone","device_id":"7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f","items":600,"new":600,"changed":0,"deleted":0,"unchanged":0,"rejected":0,"frames":4,"path":"relay then direct","duration_s":1.2,"paired":true,"end":"bye"}
 ```
 
-`device_id` is the phone's `endpoint_id` in `zone devices --json`. A session is one line, written
-when it ends. More kinds and more fields may be added, so skip what you do not know.
+`device_id` is the phone's `endpoint_id` in `zone devices --json`. A session has one `link_session`
+line, written when it ends. More kinds and more fields may be added, so skip what you do not know.
 
 `--follow` first prints the newest events (`--limit N`, 50 unless you say otherwise, 0 for none),
 then each new one as it happens. `--after SEQ` prints only events numbered above `SEQ`: a program

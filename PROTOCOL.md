@@ -145,7 +145,7 @@ Every object has `t`. Phone speaks first.
 
 A phone may send `{"t":"ping"}` at any time after welcome, and the computer answers `{"t":"pong"}`. When `n` is a string or a number it is echoed, so the phone can match the answer to the ping it sent. A session with no frame for 60 seconds still ends. A phone that keeps one session open sends a ping inside that minute so quiet does not look like the other side has gone. **Zone for iPhone 1.0.7 never sends a ping**: each of its sessions runs from `hello` to `bye` and closes, and its decoder does not know `pong`, so a phone build that starts to ping has to learn `pong` in the same change.
 
-A phone has one session. Dialing again (waking, changing networks, Sync now) replaces the session already open from that phone: the earlier one ends, the new one is welcomed, and anything the earlier one had not acknowledged stays pending on the phone. Sending it again is harmless. A different phone is not affected. Three phones can stay connected at once, including while each of them is handing a new dial over the session it replaces. `busy` is only when other phones already hold every session.
+A phone has one session. Dialing again (waking, changing networks, Sync now) replaces the session already open from that phone: the earlier one ends, the new one is welcomed, and anything the earlier one had not acknowledged stays pending on the phone. Sending it again is harmless. A different phone is not affected. Three phones can stay connected at once, including while each of them is handing a new dial over the session it replaces. The computer holds eight sessions at once, counting one that is being replaced. A phone that finds them all taken waits up to 1.5 seconds for a place and is then refused `busy`.
 
 Rules:
 

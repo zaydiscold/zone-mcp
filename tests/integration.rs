@@ -244,6 +244,10 @@ fn link_pairing_and_sync_over_iroh() {
     }
     assert_eq!(report["stored"], 600);
     assert_eq!(report["path"], "direct", "a loopback address was given, so the path is direct");
+    // The feed says the phone is sending while it is, and what it sent when it is done.
+    let kinds = feed_kinds(&feed(&sandbox, &[]));
+    let sending = kinds.iter().position(|kind| kind == "link_receiving").unwrap_or_else(|| panic!("{kinds:?}"));
+    assert!(sending < kinds.iter().position(|kind| kind == "link_session").unwrap(), "{kinds:?}");
     let database_id = report["computer"]["id"].as_str().unwrap().to_string();
 
     // Row counts by kind match what was sent.
