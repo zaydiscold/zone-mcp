@@ -11,6 +11,8 @@ public struct ActivityEvent: Identifiable, Equatable, Sendable {
         case pairOffered = "pair_offered"
         case paired
         case unpaired
+        /// A phone is in the middle of a long send. Comes every few seconds until it stops.
+        case linkReceiving = "link_receiving"
         case linkSession = "link_session"
         case linkRefused = "link_refused"
         case flashReceived = "flash_received"
@@ -96,13 +98,21 @@ public struct ActivityEvent: Identifiable, Equatable, Sendable {
         }
     }
 
+    /// Until when this event says things are arriving. It is counted from when it happened, so
+    /// one read late (after the Mac slept) shows nothing. Nil when it says nothing about that.
+    public var receivingUntil: Date? {
+        // A little longer than zone waits before it says so again, so it does not flicker.
+        if kind == .linkReceiving { return date.addingTimeInterval(6) }
+        return broughtItems ? date.addingTimeInterval(4) : nil
+    }
+
     /// Whether the event belongs in the list a person reads: things arriving, phones coming
     /// and going, and anything that went wrong. The service starting, the relay connecting,
     /// a pair code being shown or a phone checking in with nothing new are not news (the
     /// state they lead to is shown elsewhere).
     public var isNews: Bool {
         switch kind {
-        case .pairOffered, .unknown, .daemonStarted, .daemonStopped, .relayConnected, .relayLost: return false
+        case .linkReceiving, .pairOffered, .unknown, .daemonStarted, .daemonStopped, .relayConnected, .relayLost: return false
         case .linkSession: return (arrived ?? 0) > 0 || (items ?? 0) > 0
         default: return true
         }
@@ -304,6 +314,7 @@ public enum ActivityWords {
     public static func headline(_ event: ActivityEvent) -> String {
         let phone = event.device ?? "your iPhone"
         switch event.kind {
+        case .linkReceiving: return "Receiving from \(phone)"
         case .linkSession:
             let arrived = event.arrived ?? 0
             if arrived > 0 {

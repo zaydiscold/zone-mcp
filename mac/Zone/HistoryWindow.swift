@@ -26,6 +26,7 @@ final class HistoryWindowController: NSObject, NSWindowDelegate, WKUIDelegate, W
     private let model: AppModel
     private var webView: WKWebView?
     private var port: Int?
+    private var loadTask: Task<Void, Never>?
     /// The place in the page that was asked for last.
     private(set) var route: PageRoute = .home
     var onClose: () -> Void = {}
@@ -100,12 +101,16 @@ final class HistoryWindowController: NSObject, NSWindowDelegate, WKUIDelegate, W
     func load() {
         state.load = .loading
         let route = route
-        Task {
+        // Asked again while it loads: only the place asked for last counts.
+        loadTask?.cancel()
+        loadTask = Task {
             do {
                 let url = try await model.historyLink(route)
+                guard !Task.isCancelled else { return }
                 port = url.port
                 webView?.load(URLRequest(url: url))
             } catch {
+                guard !Task.isCancelled else { return }
                 state.load = .failed(error.localizedDescription)
             }
         }
@@ -116,10 +121,16 @@ final class HistoryWindowController: NSObject, NSWindowDelegate, WKUIDelegate, W
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        state.load = .failed(error.localizedDescription)
+        failed(error)
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        failed(error)
+    }
+
+    private func failed(_ error: Error) {
+        // A load given up for a newer one has not failed: the newer one says how it went.
+        if (error as NSError).domain == NSURLErrorDomain, (error as NSError).code == NSURLErrorCancelled { return }
         state.load = .failed(error.localizedDescription)
     }
 

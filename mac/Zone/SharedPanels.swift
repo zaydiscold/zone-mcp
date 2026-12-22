@@ -409,7 +409,7 @@ struct AgentRow: View {
     private var home: String { model.env.home.path }
 
     var body: some View {
-        let busy = model.busyAgents.contains(agent.id)
+        let busy = model.isBusy(agent)
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 10) {
                 AgentBadge(id: agent.id, appIcon: calm)
