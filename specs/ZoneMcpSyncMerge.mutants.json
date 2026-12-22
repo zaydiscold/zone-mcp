@@ -3,11 +3,31 @@
     "name": "Flash omits sealed_at guard and overwrites newer Link edit",
     "replace": [
       [
-        "  /\\ LET staleFlash == storedUpdatedAt > 0 /\\ storedUpdatedAt > s",
-        "  /\\ LET staleFlash == FALSE"
+        "  /\\ LET stale == storedUpdatedAt > s\n",
+        "  /\\ LET stale == FALSE\n"
       ]
     ],
     "expect": "NoStaleFlashOverwrite"
+  },
+  {
+    "name": "Flash checks removed table before sealed_at guard and drops undo row",
+    "replace": [
+      [
+        "         drops == ~stale /\\ removedVersion > 0 /\\ ~stays\n",
+        "         drops == removedVersion > 0 /\\ ~stays\n"
+      ]
+    ],
+    "expect": "RemovedSurvivesStaleFlash"
+  },
+  {
+    "name": "reconcile_live_ids ignores devices with phone_id IS NULL when counting distinct phones",
+    "replace": [
+      [
+        "  /\\ LET phones == IF phoneBPaired THEN 2 ELSE 1\n",
+        "  /\\ LET phones == 1\n"
+      ]
+    ],
+    "expect": "NoCrossPhoneReconcilePrune"
   },
   {
     "name": "agents::set_enabled splits setting write and event write across transactions",

@@ -902,8 +902,9 @@ impl Db {
              WHERE id = ?1 AND deleted = 0";
 
         let tx = self.write()?;
+        // A phone that never said its id is still a phone: counted by its endpoint.
         let distinct_phones: i64 = tx.query_row(
-            "SELECT count(DISTINCT phone_id) FROM devices WHERE phone_id IS NOT NULL",
+            "SELECT count(DISTINCT coalesce(phone_id, endpoint_id)) FROM devices",
             [],
             |row| row.get(0),
         )?;
@@ -1587,15 +1588,19 @@ impl Db {
         Ok(Some(device_id))
     }
 
-    /// Notes what a phone said about itself in a flash.
-    pub fn touch_device(&self, endpoint_id: &str, phone: &PhoneInfo, now: f64) -> Result<()> {
-        self.writer()?.execute(
+    /// Notes what a phone said about itself in a flash. False when no phone has this row any
+    /// more (it can go while the flash is being opened).
+    pub fn touch_device(&self, endpoint_id: &str, phone: &PhoneInfo, now: f64) -> Result<bool> {
+        let updated = self.writer()?.execute(
             "UPDATE devices SET phone_id = coalesce(?2, phone_id), name = coalesce(?3, name), app = coalesce(?4, app), \
              last_seen = ?5 WHERE endpoint_id = ?1",
             params![endpoint_id, phone.id, phone.name, phone.app, now],
         )?;
+        if updated == 0 {
+            return Ok(false);
+        }
         store_look(self.writer()?, endpoint_id, phone)?;
-        Ok(())
+        Ok(true)
     }
 
     /// Notes that a paired phone delivered a batch. `items` is how many of them were new or changed.
@@ -2058,6 +2063,16 @@ fn apply_one(tx: &Connection, item: &Item, delivery: &Delivery<'_>, sealed_at: O
         )
         .optional()?;
 
+    if delivery.carrier == Carrier::Flash
+        && let Some(sealed) = sealed_at
+        && stored.as_ref().is_some_and(|s| s.updated_at > sealed)
+    {
+        // A Flash sealed before a newer Link edit or deletion must not wind the row back, nor
+        // take away the words kept for Put back when the person removed the newer version here.
+        applied.kept_newer += 1;
+        return Ok(());
+    }
+
     // An item the person removed from this computer stays removed whoever sends it again, in
     // the version they removed or an older one. Two things end that: the phone deleting the
     // item (then it is simply deleted), and a newer edit of it (then it is back, as the phone
@@ -2085,12 +2100,6 @@ fn apply_one(tx: &Connection, item: &Item, delivery: &Delivery<'_>, sealed_at: O
 
     let decision = if comes_back {
         Decision::Replace
-    } else if delivery.carrier == Carrier::Flash
-        && let Some(sealed) = sealed_at
-        && stored.as_ref().is_some_and(|s| s.updated_at > sealed)
-    {
-        // A Flash sealed before a newer Link edit or deletion must not wind the row back.
-        Decision::Keep
     } else {
         merge_decision(delivery.carrier, stored.as_ref().map(|s| (s.updated_at, s.deleted)), item.updated_at, item.deleted)
     };
@@ -3774,4 +3783,92 @@ mod tests {
         assert_eq!(db.get("NOTE-1").unwrap().unwrap().text, "older flash copy");
     }
 
+    #[test]
+    fn stale_flash_deletion_does_not_destroy_local_removed_undo_row() {
+        let mut db = Db::open_in_memory().unwrap();
+        let note = Item {
+            id: "NOTE-REM".into(),
+            kind: "note".into(),
+            source: None,
+            created_at: 100.0,
+            updated_at: 200.0,
+            text: "keep in undo".into(),
+            title: None,
+            duration_s: None,
+            engine: None,
+            status: None,
+            extra: "{}".into(),
+            rev: Some("rev-2".into()),
+            deleted: false,
+        };
+        let link = Delivery { carrier: Carrier::Link, device_id: Some("phone"), received_at: 205.0 };
+        db.apply_items(&[note], &link).unwrap();
+        assert_eq!(db.remove_items(&["NOTE-REM".into()], 210.0).unwrap(), vec!["NOTE-REM"]);
+        assert!(db.is_removed("NOTE-REM"));
+
+        // An older Flash sealed at 180.0 (before the 200.0 version was removed) carrying a deletion
+        // must not erase the local undo row.
+        let stale_delete = Item {
+            id: "NOTE-REM".into(),
+            kind: "note".into(),
+            source: None,
+            created_at: 100.0,
+            updated_at: 150.0,
+            text: String::new(),
+            title: None,
+            duration_s: None,
+            engine: None,
+            status: None,
+            extra: "{}".into(),
+            rev: Some("rev-1".into()),
+            deleted: true,
+        };
+        let flash = Delivery { carrier: Carrier::Flash, device_id: Some("phone"), received_at: 220.0 };
+        let (applied, _) = db.apply_items_noting_sealed(&[stale_delete], &flash, Some(180.0)).unwrap();
+        assert_eq!(applied.kept_newer, 1);
+        assert!(db.is_removed("NOTE-REM"), "stale flash must not delete the local removed undo row");
+        assert_eq!(db.restore_items(&["NOTE-REM".into()]).unwrap(), vec!["NOTE-REM"]);
+        assert_eq!(db.get("NOTE-REM").unwrap().unwrap().text, "keep in undo");
+    }
+
+    #[test]
+    fn reconcile_counts_devices_without_phone_id_so_unattributed_notes_are_not_pruned() {
+        let mut db = Db::open_in_memory().unwrap();
+        // Device A has phone_id = 'PHONE-A'; Device B is paired without phone_id (NULL).
+        db.conn
+            .execute(
+                "INSERT INTO devices (endpoint_id, phone_id, name, paired_at) VALUES ('ep-a', 'PHONE-A', 'Phone A', 1.0), ('ep-b', NULL, 'Phone B', 2.0)",
+                [],
+            )
+            .unwrap();
+        let make_note = |id: &str| Item {
+            id: id.into(),
+            kind: "note".into(),
+            source: None,
+            created_at: 50.0,
+            updated_at: 50.0,
+            text: "hello".into(),
+            title: None,
+            duration_s: None,
+            engine: None,
+            status: None,
+            extra: "{}".into(),
+            rev: None,
+            deleted: false,
+        };
+        // Phone B delivered an unattributed note (device_id = NULL).
+        db.apply_items(&[make_note("NOTE-FROM-B")], &Delivery { carrier: Carrier::Link, device_id: None, received_at: 60.0 })
+            .unwrap();
+        // Phone A delivers a note and then reconciles with only its own live ID.
+        db.apply_items(&[make_note("NOTE-FROM-A")], &Delivery { carrier: Carrier::Link, device_id: Some("PHONE-A"), received_at: 70.0 })
+            .unwrap();
+        let mut manifest = std::collections::BTreeMap::new();
+        manifest.insert("note".to_string(), vec!["NOTE-FROM-A".into()]);
+        assert_eq!(db.reconcile_live_ids_durable(Some("PHONE-A"), &manifest, 80.0).unwrap(), 0);
+        assert!(!db.get("NOTE-FROM-B").unwrap().unwrap().deleted, "Phone B's unattributed note must survive Phone A's reconcile");
+        // The other way round is worse: a phone that never said its id would claim everything.
+        manifest.insert("note".to_string(), vec!["NOTE-FROM-B".into()]);
+        assert_eq!(db.reconcile_live_ids_durable(None, &manifest, 90.0).unwrap(), 0);
+        assert!(!db.get("NOTE-FROM-A").unwrap().unwrap().deleted, "Phone A's note must survive Phone B's reconcile");
+    }
 }

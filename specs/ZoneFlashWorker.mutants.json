@@ -1,0 +1,27 @@
+[
+  {
+    "name": "Start over queues its Reset without stopping the solve that is running",
+    "replace": [["  /\\ resetWaits' = TRUE\n  /\\ cancel' = TRUE\n", "  /\\ resetWaits' = TRUE\n  /\\ UNCHANGED cancel\n"]],
+    "expect": "SolveIsStopped"
+  },
+  {
+    "name": "A picture is taken before the Reset that waits, and runs with cancel cleared",
+    "replace": [["        /\\ ~resetWaits\n        /\\ frames > 0\n", "        /\\ frames > 0\n"]],
+    "expect": "SolveIsStopped"
+  },
+  {
+    "name": "The solve does not look at cancel",
+    "replace": [["  /\\ LET stopped == cancel\n", "  /\\ LET stopped == FALSE\n"]],
+    "expect": "NoStoreAfterStop"
+  },
+  {
+    "name": "store_opened does not look at whether touch_device found the row",
+    "replace": [["  /\\ LET there == row = openedFor\n", "  /\\ LET there == TRUE\n"]],
+    "expect": "NothingStoredForAGoneRow"
+  },
+  {
+    "name": "A row that went is taken for an unpaired phone and the flash is refused for good",
+    "replace": [["         forGood == FALSE\n", "         forGood == TRUE\n"]],
+    "expect": "APairedPhoneIsNotTurnedAway"
+  }
+]
