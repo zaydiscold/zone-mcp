@@ -1,0 +1,32 @@
+[
+  {
+    "name": "Watcher never reaps finished abandoned threads, leaking abandoned count forever",
+    "replace": [
+      [
+        "      reapedTracked == abandonedRunning",
+        "      reapedTracked == abandonedTracked"
+      ]
+    ],
+    "expect": "NoAbandonedLeak"
+  },
+  {
+    "name": "Watcher ignores MaxAbandoned cap and spawns unbounded threads",
+    "replace": [
+      [
+        "                    IF reapedTracked >= MaxAbandoned",
+        "                    IF FALSE"
+      ]
+    ],
+    "expect": "BoundedLiveThreads"
+  },
+  {
+    "name": "Watcher returns early when folder is cleared at MaxAbandoned without clearing daemon.json",
+    "replace": [
+      [
+        "                         /\\ IF configured = \"none\"\n                            THEN publishedFolder' = \"none\"\n                            ELSE UNCHANGED publishedFolder",
+        "                         /\\ UNCHANGED publishedFolder"
+      ]
+    ],
+    "expect": "PublishedMatchesClearedFolder"
+  }
+]

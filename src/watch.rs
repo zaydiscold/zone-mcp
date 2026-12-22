@@ -13,6 +13,7 @@
 //!   say "waiting for macOS permission to read the backup folder" instead of nothing.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 
@@ -39,8 +40,19 @@ struct InFlight {
     folder: String,
     started_at: f64,
     result: Receiver<Result<Vec<Scanned>>>,
+    /// True once the read's thread has ended, so a read left behind stops counting.
+    done: Arc<AtomicBool>,
     /// Whether the log has said that this read is taking long.
     nagged: bool,
+}
+
+/// Says the thread has ended, however it ends.
+struct DoneGuard(Arc<AtomicBool>);
+
+impl Drop for DoneGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
 }
 
 pub struct Watcher {
@@ -50,7 +62,9 @@ pub struct Watcher {
     dir: PathBuf,
     scan: ScanFn,
     in_flight: Option<InFlight>,
-    abandoned: usize,
+    /// Reads left behind because the folder setting changed under them. Each is dropped from
+    /// here once its thread ends.
+    abandoned: Vec<Arc<AtomicBool>>,
     /// The folder the log has announced.
     announced: Option<String>,
     /// The folder that has answered a read at least once.
@@ -76,7 +90,7 @@ impl Watcher {
             dir,
             scan,
             in_flight: None,
-            abandoned: 0,
+            abandoned: Vec::new(),
             announced: None,
             answered: None,
             last_activity: None,
@@ -103,12 +117,16 @@ impl Watcher {
     /// Reads that were left behind, still blocked, because the folder setting changed.
     #[cfg(test)]
     pub fn abandoned(&self) -> usize {
-        self.abandoned
+        self.abandoned.len()
     }
 
     /// One step. Never touches the backup folder itself and never waits for a read, so it
     /// always returns promptly. `now` is Unix seconds.
     pub fn tick(&mut self, now: f64) -> Result<()> {
+        self.abandoned.retain(|done| !done.load(Ordering::Acquire));
+        if self.abandoned.len() < MAX_ABANDONED {
+            self.said_full = false;
+        }
         let (folder, seen) = {
             let db = self.db.lock().map_err(|_| anyhow!("the library is unavailable"))?;
             (db.meta_get("backup_folder")?, read_seen(&db)?)
@@ -142,20 +160,24 @@ impl Watcher {
                         return Ok(());
                     }
                     // The setting changed under a read that is stuck. It cannot be cancelled.
-                    if self.abandoned >= MAX_ABANDONED {
-                        if !self.said_full {
+                    if self.abandoned.len() >= MAX_ABANDONED {
+                        if folder.is_none() {
+                            self.announced = None;
+                            self.last_error = None;
+                            self.publish(None, true);
+                        } else if !self.said_full {
                             self.said_full = true;
                             warn!(
                                 "backup folder: {} reads of earlier folders are still blocked, so no new read is started \
                                  until one of them answers or zone is restarted",
-                                self.abandoned + 1
+                                self.abandoned.len() + 1
                             );
                         }
                         return Ok(());
                     }
-                    self.abandoned += 1;
+                    let flight = self.in_flight.take().expect("checked above");
                     warn!("backup folder: the read of {} never answered and is left behind", flight.folder);
-                    self.in_flight = None;
+                    self.abandoned.push(flight.done);
                 }
                 Err(TryRecvError::Disconnected) => {
                     warn!("backup folder: the read of {} ended without an answer", flight.folder);
@@ -198,11 +220,14 @@ impl Watcher {
             }
         }
         let (sender, receiver) = std::sync::mpsc::channel();
+        let done = Arc::new(AtomicBool::new(false));
+        let guard_done = Arc::clone(&done);
         let scan = self.scan.clone();
         let path = PathBuf::from(&folder);
         // A plain thread, not the runtime's blocking pool: a read stuck in the kernel must
         // not keep the daemon from shutting down.
         let spawned = std::thread::Builder::new().name("backup-folder-read".to_string()).spawn(move || {
+            let _done = DoneGuard(guard_done);
             let _ = sender.send(scan(&path, &seen));
         });
         if let Err(error) = spawned {
@@ -210,7 +235,7 @@ impl Watcher {
             return;
         }
         self.last_activity = Some(now);
-        self.in_flight = Some(InFlight { folder, started_at: now, result: receiver, nagged: false });
+        self.in_flight = Some(InFlight { folder, started_at: now, result: receiver, done, nagged: false });
         let view = self.in_flight.as_ref().map(flight_view);
         self.publish(view, false);
     }
@@ -541,5 +566,42 @@ mod tests {
         settle(&mut watcher, 3002.0);
         assert_eq!(rig.published().folder.as_deref(), Some("/nonexistent/stuck-7"));
         assert!(rig.published().error.is_some());
+        // Once every abandoned thread finishes, the abandoned count returns to zero.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while watcher.abandoned() > 0 && std::time::Instant::now() < deadline {
+            watcher.tick(3003.0).unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(watcher.abandoned(), 0, "finished abandoned reads must be reaped");
+    }
+
+    #[test]
+    fn clearing_the_folder_at_the_abandoned_cap_clears_published_state() {
+        let rig = Rig::new();
+        let starts = Arc::new(AtomicUsize::new(0));
+        let (scan, release) = blocking_scan(starts);
+        let mut watcher = Watcher::with_scan(rig.db.clone(), rig.info.clone(), rig.dir.path().to_path_buf(), scan);
+
+        for index in 0..=(MAX_ABANDONED + 1) {
+            rig.set_folder(&format!("/nonexistent/cap-{index}"));
+            watcher.tick(2000.0 + index as f64 * 10.0).unwrap();
+        }
+        assert_eq!(watcher.abandoned(), MAX_ABANDONED);
+        assert!(watcher.reading());
+        // A read that takes a second or more is written to daemon.json, for `zone status`.
+        let stuck = format!("/nonexistent/cap-{MAX_ABANDONED}");
+        rig.set_folder(&stuck);
+        watcher.tick(2090.0).unwrap();
+        assert_eq!(rig.on_disk().unwrap().folder, Some(stuck));
+
+        // No folder any more: daemon.json stops naming one, though no read can be let go.
+        rig.db.lock().unwrap().meta_delete("backup_folder").unwrap();
+        watcher.tick(2100.0).unwrap();
+        assert_eq!(rig.published(), BackupWatch::default());
+        assert_eq!(rig.on_disk().unwrap(), BackupWatch::default());
+
+        for _ in 0..=MAX_ABANDONED {
+            let _ = release.send(());
+        }
     }
 }
