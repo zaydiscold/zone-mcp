@@ -22,6 +22,7 @@ macro_rules! eprint {
 
 mod admin;
 mod agents;
+mod audio;
 mod background;
 mod backup;
 mod cli;
@@ -565,6 +566,16 @@ enum DevAction {
         /// Seconds to wait for the connection
         #[arg(long, default_value_t = 30)]
         timeout: u64,
+        /// Send this file as the recording of a meeting, after the items: ID=FILE (repeatable).
+        /// Sent only to a computer whose welcome says it keeps audio
+        #[arg(long, value_name = "ID=FILE")]
+        audio: Vec<String>,
+        /// Bytes of audio per message (default: what the computer asks for)
+        #[arg(long, value_name = "BYTES", default_value_t = 0)]
+        audio_chunk: usize,
+        /// Drop the connection, without goodbye, once this many bytes of audio were sent
+        #[arg(long, value_name = "BYTES")]
+        audio_cut_after: Option<u64>,
     },
     /// Draw a flash as numbered PNG pictures of QR codes, sealed with a pairing secret
     FlashEncode {
@@ -867,6 +878,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 accent,
                 protocol_version,
                 timeout,
+                audio,
+                audio_chunk,
+                audio_cut_after,
             } => {
                 let options = fakephone::Options {
                     url,
@@ -888,6 +902,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     accent,
                     version: protocol_version,
                     timeout: Duration::from_secs(timeout),
+                    audio: audio.iter().map(|pair| fakephone::audio_option(pair)).collect::<anyhow::Result<_>>()?,
+                    audio_chunk,
+                    audio_cut_after,
                 };
                 let report = runtime()?.block_on(fakephone::run(options))?;
                 println!("{}", serde_json::to_string_pretty(&report)?);

@@ -9,6 +9,7 @@ use anyhow::{Result, anyhow, bail};
 use iroh::{Endpoint, Watcher};
 use serde_json::json;
 
+use crate::audio::AudioStore;
 use crate::background;
 use crate::daemon_info::{self, DaemonInfo};
 use crate::db::Db;
@@ -35,6 +36,14 @@ pub struct Options {
     pub port: Option<u16>,
     /// Do not echo the log to stderr (the log file is still written).
     pub quiet: bool,
+}
+
+/// Set to `0` and this computer does not say it keeps meeting audio, so no phone sends any.
+/// Recordings already here stay, and still follow their meetings when those are deleted.
+pub const ENV_KEEP_AUDIO: &str = "ZONE_KEEP_AUDIO";
+
+fn keeps_audio() -> bool {
+    !matches!(std::env::var(ENV_KEEP_AUDIO).as_deref().map(str::trim), Ok("0") | Ok("off") | Ok("false") | Ok("no"))
 }
 
 /// Why `zone serve` stopped, which decides its exit status.
@@ -94,6 +103,14 @@ pub async fn run(options: Options) -> Result<std::process::ExitCode> {
     // Pairing codes that ran out while zone was not running.
     db.delete_expired_offers(paths::now_unix())?;
     let db = Arc::new(Mutex::new(db));
+    // Meeting recordings phones sent. What may no longer be kept (a meeting deleted while
+    // zone was not running, a file left half written) is cleared before anything is served.
+    let audio = AudioStore::open(&dir)?;
+    match audio.sweep(&db, paths::now_unix()) {
+        Ok(swept) if swept.any() => info!("audio: cleared {} recordings that are no longer kept", swept.recordings + swept.partial + swept.stray),
+        Ok(_) => {}
+        Err(error) => warn!("audio: could not clear old recordings: {error:#}"),
+    }
 
     let key = link::load_or_create_key(&dir)?;
     let endpoint_id = link::endpoint_id_text(&key);
@@ -141,16 +158,25 @@ pub async fn run(options: Options) -> Result<std::process::ExitCode> {
         flash: crate::flash::worker::FlashWorker::start(db.clone()),
     });
     let web_task = tokio::spawn(web::serve(listener, web_state));
-    let link_task = tokio::spawn(link::accept_loop(endpoint.clone(), LinkState::new(db.clone(), computer_name)));
+    let link_task = tokio::spawn(link::accept_loop(endpoint.clone(), LinkState::new(db.clone(), computer_name, keeps_audio().then(|| audio.clone()))));
     let info_task = tokio::spawn(keep_info_fresh(endpoint.clone(), info.clone(), dir.clone(), db.clone()));
     let backup_task = tokio::spawn(watch_backup_folder(db.clone(), info.clone(), dir.clone()));
     // Words removed on the page are kept thirty days, then erased, whether or not the page is open.
+    // A meeting's recording goes with its words, and one that stopped arriving is cleared.
     let erase_db = db.clone();
+    let erase_audio = audio.clone();
     let erase_task = tokio::spawn(async move {
         loop {
-            if let Ok(db) = erase_db.lock() {
-                let _ = db.erase_old_removed(paths::now_unix());
-            }
+            let (db, audio) = (erase_db.clone(), erase_audio.clone());
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Ok(db) = db.lock() {
+                    let _ = db.erase_old_removed(paths::now_unix());
+                }
+                if let Err(error) = audio.sweep(&db, paths::now_unix()) {
+                    warn!("audio: could not clear old recordings: {error:#}");
+                }
+            })
+            .await;
             tokio::time::sleep(Duration::from_secs(3600)).await;
         }
     });

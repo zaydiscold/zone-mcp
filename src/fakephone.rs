@@ -58,6 +58,18 @@ pub struct Options {
     pub version: Option<i64>,
     /// How long to wait for the connection.
     pub timeout: Duration,
+    /// Recordings to send after the items: a meeting's id and the file that is its audio.
+    pub audio: Vec<(String, PathBuf)>,
+    /// Bytes of audio per message. 0 uses what the computer's welcome asks for.
+    pub audio_chunk: usize,
+    /// Drop the connection, without `bye`, once this many bytes of audio were sent.
+    pub audio_cut_after: Option<u64>,
+}
+
+/// Reads `ID=FILE` as the command line gives a recording.
+pub fn audio_option(pair: &str) -> Result<(String, PathBuf)> {
+    let (id, file) = pair.split_once('=').context("--audio takes ID=FILE: a meeting's id and the file that is its recording")?;
+    Ok((id.trim().to_ascii_uppercase(), PathBuf::from(file)))
 }
 
 /// The phone's identity as saved between runs.
@@ -466,6 +478,28 @@ pub async fn run(options: Options) -> Result<Value> {
         acks.push(json!({ "seq": seq, "sent": frame.len(), "stored": ack.get("stored"), "rejected": ack.get("rejected") }));
     }
 
+    // Meeting audio, after the words and only to a computer that says it keeps audio.
+    if !options.audio.is_empty() {
+        let keeps = answer.get("computer").and_then(|c| c.get("audio")).filter(|a| a.get("v").and_then(Value::as_i64) == Some(crate::audio::VERSION)).cloned();
+        match keeps {
+            None => report["audio"] = json!({ "offered": false, "why": "the computer's welcome does not say it keeps audio" }),
+            Some(keeps) => {
+                let sent = send_audio(&options, &keeps, &mut send, &mut recv).await?;
+                let cut = sent.get("cut").and_then(Value::as_bool) == Some(true);
+                report["audio"] = sent;
+                if cut {
+                    // As a phone that lost its connection: no bye, the stream just ends.
+                    connection.close(1u32.into(), b"cut");
+                    endpoint.close().await;
+                    report["result"] = json!("cut");
+                    report["stored"] = json!(stored_total);
+                    report["elapsed_ms"] = json!(started.elapsed().as_millis() as u64);
+                    return Ok(report);
+                }
+            }
+        }
+    }
+
     // bye
     codec::write_frame(&mut send, &json!({ "t": "bye" })).await?;
     let _ = send.finish();
@@ -485,6 +519,79 @@ pub async fn run(options: Options) -> Result<Value> {
     report["path"] = json!(if first_path == last_path { last_path.to_string() } else { format!("{first_path} then {last_path}") });
     report["elapsed_ms"] = json!(started.elapsed().as_millis() as u64);
     Ok(report)
+}
+
+/// The phone's side of "Meeting audio" in PROTOCOL.md: asks what the computer holds, then
+/// offers each recording and sends the pieces the computer asks for, one answer per piece.
+async fn send_audio(options: &Options, keeps: &Value, send: &mut iroh::endpoint::SendStream, recv: &mut iroh::endpoint::RecvStream) -> Result<Value> {
+    let asked = keeps.get("max_chunk").and_then(Value::as_u64).unwrap_or(crate::audio::MAX_CHUNK as u64) as usize;
+    let piece = if options.audio_chunk == 0 { asked } else { options.audio_chunk }.max(1);
+    codec::write_frame(send, &json!({ "t": "audio_list" })).await?;
+    let held = codec::read_frame(recv, IDLE_TIMEOUT).await.map_err(|e| anyhow!("no answer to audio_list: {e}"))?;
+    if held.get("t").and_then(Value::as_str) != Some("audio_held") {
+        bail!("expected audio_held, got {held}");
+    }
+    let mut files = Vec::new();
+    let mut sent_bytes = 0u64;
+    let mut cut = false;
+    'files: for (id, path) in &options.audio {
+        let bytes = std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
+        let sha256 = crate::audio::sha256_hex(&bytes);
+        let mut file = json!({ "id": id, "bytes": bytes.len(), "sha256": sha256 });
+        if held.get("held").and_then(|h| h.get(id)).and_then(Value::as_str) == Some(sha256.as_str()) {
+            // The computer already holds this exact file: nothing is offered.
+            file["held"] = json!(true);
+            files.push(file);
+            continue;
+        }
+        codec::write_frame(send, &json!({ "t": "audio_offer", "id": id, "bytes": bytes.len(), "sha256": sha256, "mime": crate::audio::MIME, "duration_s": null })).await?;
+        let ready = codec::read_frame(recv, IDLE_TIMEOUT).await.map_err(|e| anyhow!("no answer to audio_offer: {e}"))?;
+        if ready.get("t").and_then(Value::as_str) != Some("audio_ready") {
+            bail!("expected audio_ready, got {ready}");
+        }
+        if let Some(why) = ready.get("refused") {
+            file["refused"] = why.clone();
+            files.push(file);
+            continue;
+        }
+        if ready.get("done").and_then(Value::as_bool) == Some(true) {
+            file["done"] = json!(true);
+            file["sent"] = json!(0);
+            files.push(file);
+            continue;
+        }
+        let mut offset = ready.get("offset").and_then(Value::as_u64).context("audio_ready has no offset")? as usize;
+        file["from"] = json!(offset);
+        let mut sent = 0u64;
+        while offset < bytes.len() {
+            if options.audio_cut_after.is_some_and(|limit| sent_bytes >= limit) {
+                cut = true;
+                file["sent"] = json!(sent);
+                files.push(file);
+                break 'files;
+            }
+            let end = (offset + piece).min(bytes.len());
+            codec::write_frame(send, &json!({ "t": "audio_chunk", "id": id, "offset": offset, "data": crate::audio::encode_base64(&bytes[offset..end]) })).await?;
+            let ack = codec::read_frame(recv, IDLE_TIMEOUT).await.map_err(|e| anyhow!("no answer to audio_chunk: {e}"))?;
+            if ack.get("t").and_then(Value::as_str) != Some("audio_ack") {
+                bail!("expected audio_ack, got {ack}");
+            }
+            if let Some(error) = ack.get("error") {
+                file["error"] = error.clone();
+                break;
+            }
+            sent += (end - offset) as u64;
+            sent_bytes += (end - offset) as u64;
+            if ack.get("done").and_then(Value::as_bool) == Some(true) {
+                file["done"] = json!(true);
+                break;
+            }
+            offset = ack.get("offset").and_then(Value::as_u64).context("audio_ack has no offset")? as usize;
+        }
+        file["sent"] = json!(sent);
+        files.push(file);
+    }
+    Ok(json!({ "offered": true, "held_before": held.get("held"), "partial_before": held.get("partial"), "files": files, "sent_bytes": sent_bytes, "cut": cut }))
 }
 
 #[cfg(test)]

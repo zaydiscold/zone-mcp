@@ -129,6 +129,25 @@ CREATE TABLE IF NOT EXISTS removed (
     words           INTEGER NOT NULL DEFAULT 0,
     erased_at       REAL
 );
+
+-- Meeting recordings a phone sent (PROTOCOL.md, "Meeting audio"). The audio itself is a file
+-- in the data directory's `audio` folder, named by the meeting's id; this says what the file
+-- is. `complete` 1 is the recording the page plays, verified against its hash. `complete` 0
+-- is one still arriving, in a file of its own, beside the playable one it will replace. Added
+-- after zone 0.1.4; an older zone opening the library ignores it.
+CREATE TABLE IF NOT EXISTS recordings (
+    id          TEXT NOT NULL,
+    complete    INTEGER NOT NULL,
+    sha256      TEXT NOT NULL,
+    bytes       INTEGER NOT NULL,
+    mime        TEXT NOT NULL,
+    duration_s  REAL,
+    device_id   TEXT,
+    carrier     TEXT NOT NULL,
+    started_at  REAL NOT NULL,
+    updated_at  REAL NOT NULL,
+    PRIMARY KEY (id, complete)
+);
 "#;
 
 /// Columns added to tables that libraries made by an earlier zone already have. Each is added
@@ -602,6 +621,53 @@ pub struct Db {
 
 /// What a write inside [`Db::atomically`] says when SQLite has already ended the transaction.
 const ROLLED_BACK: &str = "SQLite rolled the transaction back by itself part way through, after an error";
+
+/// A meeting recording as the `recordings` table has it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Recording {
+    /// The meeting's item id.
+    pub id: String,
+    /// True for the playable recording, false for one still arriving.
+    pub complete: bool,
+    /// Lowercase hex SHA-256 of the whole file, as the phone said it.
+    pub sha256: String,
+    pub bytes: u64,
+    pub mime: String,
+    pub duration_s: Option<f64>,
+    pub device_id: Option<String>,
+    pub carrier: String,
+    pub started_at: f64,
+    pub updated_at: f64,
+}
+
+const RECORDING_COLUMNS: &str = "id, complete, sha256, bytes, mime, duration_s, device_id, carrier, started_at, updated_at";
+
+fn read_recording(row: &rusqlite::Row<'_>) -> rusqlite::Result<Recording> {
+    Ok(Recording {
+        id: row.get(0)?,
+        complete: row.get::<_, i64>(1)? != 0,
+        sha256: row.get(2)?,
+        bytes: row.get::<_, i64>(3)?.max(0) as u64,
+        mime: row.get(4)?,
+        duration_s: row.get(5)?,
+        device_id: row.get(6)?,
+        carrier: row.get(7)?,
+        started_at: row.get(8)?,
+        updated_at: row.get(9)?,
+    })
+}
+
+/// Where the meeting a recording belongs to stands (see [`Db::recording_owner`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecordingOwner {
+    /// The meeting is in the library. `device_id` is the phone it came from, when known.
+    Live { device_id: Option<String> },
+    /// The person removed the meeting on the page and it can still be put back. Its recording
+    /// is kept with it, unplayed, and goes when the words are erased.
+    Removed,
+    /// Deleted on the phone, erased here, or never a meeting: nothing may be kept for it.
+    Gone,
+}
 
 /// A flash this library stored (see the `flashes` table).
 #[derive(Clone, Debug, PartialEq)]
@@ -1912,6 +1978,94 @@ impl Db {
             "UPDATE removed SET text = '', title = NULL, extra = '{}', words = 0, erased_at = ?1 WHERE erased_at IS NULL AND removed_at <= ?2",
             params![now, now - REMOVED_KEPT_SECONDS],
         )?)
+    }
+
+    // ---------------------------------------------------------------- recordings
+
+    /// The recording stored for a meeting: the playable one (`complete`), or the one arriving.
+    pub fn recording(&self, id: &str, complete: bool) -> Result<Option<Recording>> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!("SELECT {RECORDING_COLUMNS} FROM recordings WHERE id = ?1 AND complete = ?2"),
+                params![id, complete as i64],
+                read_recording,
+            )
+            .optional()?)
+    }
+
+    /// Every recording row, playable and arriving.
+    pub fn recordings(&self) -> Result<Vec<Recording>> {
+        let mut statement = self.conn.prepare(&format!("SELECT {RECORDING_COLUMNS} FROM recordings ORDER BY id, complete"))?;
+        let rows = statement.query_map([], read_recording)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Writes down a recording that starts to arrive, in place of any earlier one arriving.
+    pub fn begin_recording(&self, recording: &Recording) -> Result<()> {
+        self.writer()?.execute(
+            "INSERT OR REPLACE INTO recordings (id, complete, sha256, bytes, mime, duration_s, device_id, carrier, started_at, updated_at) \
+             VALUES (?1, 0, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                recording.id,
+                recording.sha256,
+                recording.bytes as i64,
+                recording.mime,
+                recording.duration_s,
+                recording.device_id,
+                recording.carrier,
+                recording.started_at,
+                recording.updated_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Notes that more of an arriving recording is on disk, so it is not cleared away as stale.
+    pub fn touch_recording(&self, id: &str, now: f64) -> Result<()> {
+        self.writer()?.execute("UPDATE recordings SET updated_at = ?2 WHERE id = ?1 AND complete = 0", params![id, now])?;
+        Ok(())
+    }
+
+    /// The arriving recording is whole and verified: it becomes the playable one.
+    pub fn finish_recording(&mut self, id: &str, now: f64) -> Result<()> {
+        let tx = self.write()?;
+        tx.execute("DELETE FROM recordings WHERE id = ?1 AND complete = 1", params![id])?;
+        tx.execute("UPDATE recordings SET complete = 1, updated_at = ?2 WHERE id = ?1 AND complete = 0", params![id, now])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Forgets a recording: the playable one, the arriving one, or with `None` both.
+    pub fn forget_recording(&self, id: &str, complete: Option<bool>) -> Result<usize> {
+        Ok(match complete {
+            Some(complete) => self.writer()?.execute("DELETE FROM recordings WHERE id = ?1 AND complete = ?2", params![id, complete as i64])?,
+            None => self.writer()?.execute("DELETE FROM recordings WHERE id = ?1", params![id])?,
+        })
+    }
+
+    /// Changes whenever a playable recording arrives, is replaced or goes, for the page to
+    /// know there is something new to draw.
+    pub fn recordings_mark(&self) -> Result<String> {
+        let (count, latest): (i64, f64) =
+            self.conn.query_row("SELECT count(*), coalesce(max(updated_at), 0) FROM recordings WHERE complete = 1", [], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(format!("{count}@{latest}"))
+    }
+
+    /// Where the meeting a recording belongs to stands on this computer.
+    pub fn recording_owner(&self, id: &str) -> Result<RecordingOwner> {
+        let live: Option<Option<String>> = self
+            .conn
+            .query_row("SELECT device_id FROM items WHERE id = ?1 AND kind = 'meeting' AND deleted = 0", params![id], |row| row.get(0))
+            .optional()?;
+        if let Some(device_id) = live {
+            return Ok(RecordingOwner::Live { device_id });
+        }
+        let kept: Option<i64> = self
+            .conn
+            .query_row("SELECT 1 FROM removed WHERE id = ?1 AND kind = 'meeting' AND erased_at IS NULL", params![id], |row| row.get(0))
+            .optional()?;
+        Ok(if kept.is_some() { RecordingOwner::Removed } else { RecordingOwner::Gone })
     }
 
     /// The numbers behind the page's statistics: `(quarter hour, kind, items, words, recorded

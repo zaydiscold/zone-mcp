@@ -13,6 +13,7 @@ use iroh::{Endpoint, RelayMode, RelayUrl, SecretKey};
 use serde_json::{Value, json};
 use tokio::sync::{Semaphore, watch};
 
+use crate::audio::{self, AudioStore, Ready, Stored};
 use crate::codec::{self, FrameError, IDLE_TIMEOUT};
 use crate::db::{Admission, Applied, Db, Delivery, PhoneInfo};
 use crate::item::{Carrier, Item};
@@ -81,13 +82,16 @@ impl Sessions {
 pub struct LinkState {
     pub db: Arc<Mutex<Db>>,
     pub computer_name: String,
+    /// Where meeting recordings are kept. Without it the welcome does not say this computer
+    /// keeps audio, and no phone sends any.
+    pub audio: Option<Arc<AudioStore>>,
     sessions: Semaphore,
     live: Sessions,
 }
 
 impl LinkState {
-    pub fn new(db: Arc<Mutex<Db>>, computer_name: String) -> Arc<Self> {
-        Arc::new(Self { db, computer_name, sessions: Semaphore::new(MAX_SESSIONS), live: Sessions::new() })
+    pub fn new(db: Arc<Mutex<Db>>, computer_name: String, audio: Option<Arc<AudioStore>>) -> Arc<Self> {
+        Arc::new(Self { db, computer_name, audio, sessions: Semaphore::new(MAX_SESSIONS), live: Sessions::new() })
     }
 }
 
@@ -398,22 +402,24 @@ async fn session(
         .await?
     };
     let first_path = path_kind(connection);
-    codec::write_frame(
-        send,
-        &json!({
-            "t": "welcome",
-            "v": PROTOCOL_VERSION,
-            "computer": {
-                "id": database_id,
-                "name": state.computer_name,
-                "os": std::env::consts::OS,
-                "version": env!("CARGO_PKG_VERSION"),
-            },
-            "items": items,
-            "resend_all": resend_all,
-        }),
-    )
-    .await?;
+    let mut welcome = json!({
+        "t": "welcome",
+        "v": PROTOCOL_VERSION,
+        "computer": {
+            "id": database_id,
+            "name": state.computer_name,
+            "os": std::env::consts::OS,
+            "version": env!("CARGO_PKG_VERSION"),
+        },
+        "items": items,
+        "resend_all": resend_all,
+    });
+    if state.audio.is_some() {
+        // A phone sends meeting audio only to a computer that says it keeps it, and only when
+        // the person turned that on for this computer.
+        welcome["computer"]["audio"] = AudioStore::capability();
+    }
+    codec::write_frame(send, &welcome).await?;
 
     // 3. items and acks, until bye
     let mut tally = Tally::default();
@@ -445,6 +451,12 @@ async fn session(
             "paired": admission == Admission::Paired,
             "end": end,
         });
+        let mut fields = fields;
+        if tally.audio_offers > 0 {
+            // Only said when the phone sent or offered audio, so a session of words alone
+            // reads as it always did.
+            fields["audio"] = json!({ "received": tally.audio_received, "bytes": tally.audio_bytes, "offered": tally.audio_offers });
+        }
         blocking(move || {
             let db = db.lock().map_err(poisoned)?;
             db.record_path(&endpoint_id, last_path, paths::now_unix())?;
@@ -470,6 +482,10 @@ struct Tally {
     frames: usize,
     /// Items that could not be stored: no id, kind or time, or a clip over its size limit.
     rejected: usize,
+    /// Meeting recordings the phone offered, how many arrived whole, and the audio bytes kept.
+    audio_offers: usize,
+    audio_received: usize,
+    audio_bytes: u64,
 }
 
 /// Who is on the other end of an admitted session.
@@ -492,6 +508,8 @@ async fn exchange(
     let Peer { connection, state, endpoint_id, phone } = *peer;
     let short = short_id(endpoint_id);
     let mut seen_path = path_kind(connection).to_string();
+    // The recording this session is receiving: its meeting and the hash it was offered under.
+    let mut receiving: Option<(String, String)> = None;
     loop {
         let frame = tokio::select! {
             biased;
@@ -556,6 +574,10 @@ async fn exchange(
                 tally.applied.add(&applied);
                 tally.frames += 1;
                 tally.rejected += rejected;
+                if applied.deletions > 0 {
+                    // A meeting deleted on the phone takes its recording with it, now.
+                    sweep_audio(state, &short).await;
+                }
                 let mut ack = json!({ "t": "ack", "seq": seq, "stored": applied.stored() });
                 if rejected > 0 {
                     // Items without an id, kind or time, and clips over their size limit, cannot
@@ -614,15 +636,106 @@ async fn exchange(
                             tally.applied.deletions += pruned;
                             tally.applied.removed += pruned;
                             info!("link: {short} reconciled {pruned} deleted items");
+                            sweep_audio(state, &short).await;
                         }
                     }
                 }
+            }
+            // Meeting audio (PROTOCOL.md, "Meeting audio"). A zone that keeps none never said
+            // so in its welcome, and ignores these like any message it does not know.
+            Some("audio_list") if state.audio.is_some() => {
+                let reply = audio_held(state, phone.id.clone()).await?;
+                codec::write_frame(send, &reply).await?;
+            }
+            Some("audio_offer") if state.audio.is_some() => {
+                tally.audio_offers += 1;
+                let (reply, accepted) = audio_offer(state, &frame, phone.id.clone()).await?;
+                receiving = accepted;
+                codec::write_frame(send, &reply).await?;
+            }
+            Some("audio_chunk") if state.audio.is_some() => {
+                let (reply, kept, done) = audio_chunk(state, &frame, receiving.as_ref()).await?;
+                tally.audio_bytes += kept;
+                if done {
+                    tally.audio_received += 1;
+                    if let Some((id, _)) = receiving.take() {
+                        info!("link: {short} sent the recording of meeting {}", short_id(&id));
+                    }
+                }
+                codec::write_frame(send, &reply).await?;
             }
             Some("bye") => return Ok("bye"),
             // A message from a newer phone that this version does not know.
             _ => {}
         }
     }
+}
+
+/// Removes recordings whose meeting is gone. A failure is logged: the hourly sweep tries
+/// again, and a recording whose meeting is gone is not served in the meantime.
+async fn sweep_audio(state: &Arc<LinkState>, short: &str) {
+    let Some(audio) = state.audio.clone() else { return };
+    let db = state.db.clone();
+    match blocking(move || audio.sweep(&db, paths::now_unix())).await {
+        Ok(swept) if swept.any() => info!("link: {short} removed {} recordings with their meetings", swept.recordings + swept.partial),
+        Ok(_) => {}
+        Err(error) => warn!("link: recordings of deleted meetings were not removed: {error:#}"),
+    }
+}
+
+/// The answer to `audio_list`: what this computer holds from this phone.
+async fn audio_held(state: &Arc<LinkState>, device_id: Option<String>) -> Result<Value> {
+    let Some(audio) = state.audio.clone() else { bail!("this computer keeps no audio") };
+    let db = state.db.clone();
+    let (held, partial) = blocking(move || audio.held(&db, device_id.as_deref())).await?;
+    Ok(json!({ "t": "audio_held", "held": held, "partial": partial }))
+}
+
+/// The answer to `audio_offer`, and the recording this session now receives, if any.
+async fn audio_offer(state: &Arc<LinkState>, frame: &Value, device_id: Option<String>) -> Result<(Value, Option<(String, String)>)> {
+    let Some(audio) = state.audio.clone() else { bail!("this computer keeps no audio") };
+    let id = frame.get("id").cloned().filter(Value::is_string).unwrap_or(Value::Null);
+    let Some(offer) = audio::offer_from_json(frame) else {
+        return Ok((json!({ "t": "audio_ready", "id": id, "refused": audio::Refusal::BadOffer.as_str() }), None));
+    };
+    let db = state.db.clone();
+    let asked = offer.clone();
+    let ready = blocking(move || audio.offer(&db, &asked, audio::Sender { device_id: device_id.as_deref(), carrier: Carrier::Link.as_str() }, paths::now_unix())).await?;
+    Ok(match ready {
+        Ready::From(offset) => (json!({ "t": "audio_ready", "id": offer.id, "offset": offset }), Some((offer.id, offer.sha256))),
+        Ready::Done => (json!({ "t": "audio_ready", "id": offer.id, "done": true }), None),
+        Ready::Refused(why) => (json!({ "t": "audio_ready", "id": offer.id, "refused": why.as_str() }), None),
+    })
+}
+
+/// The answer to `audio_chunk`, the bytes kept, and whether the recording is now whole.
+async fn audio_chunk(state: &Arc<LinkState>, frame: &Value, receiving: Option<&(String, String)>) -> Result<(Value, u64, bool)> {
+    let Some(audio) = state.audio.clone() else { bail!("this computer keeps no audio") };
+    let id = frame.get("id").and_then(Value::as_str).map(|id| id.trim().to_ascii_uppercase()).unwrap_or_default();
+    let refused = |why: audio::Refusal, offset: u64| json!({ "t": "audio_ack", "id": id, "error": why.as_str(), "offset": offset });
+    let Some((_, sha256)) = receiving.filter(|(offered, _)| *offered == id) else {
+        return Ok((refused(audio::Refusal::NoOffer, 0), 0, false));
+    };
+    let offset = frame.get("offset").and_then(Value::as_u64);
+    // Decoded off the async threads: a piece is a quarter of a megabyte of base64.
+    let text = frame.get("data").and_then(Value::as_str).map(str::to_string);
+    let db = state.db.clone();
+    let (id_for_store, sha256) = (id.clone(), sha256.clone());
+    let stored = blocking(move || {
+        let (Some(offset), Some(data)) = (offset, text.as_deref().and_then(audio::decode_base64)) else {
+            return Ok((Stored::Refused { why: audio::Refusal::BadChunk, offset: u64::MAX }, 0));
+        };
+        let stored = audio.chunk(&db, &id_for_store, &sha256, offset, &data, paths::now_unix())?;
+        Ok((stored, data.len() as u64))
+    })
+    .await?;
+    Ok(match stored {
+        (Stored::Next(next), kept) => (json!({ "t": "audio_ack", "id": id, "offset": next }), kept, false),
+        (Stored::Done, kept) => (json!({ "t": "audio_ack", "id": id, "done": true }), kept, true),
+        // A piece that could not be read at all says nothing about where the file stands.
+        (Stored::Refused { why, offset: u64::MAX }, _) => (json!({ "t": "audio_ack", "id": id, "error": why.as_str() }), 0, false),
+        (Stored::Refused { why, offset }, _) => (refused(why, offset), 0, false),
+    })
 }
 
 pub fn short_id(endpoint_id: &str) -> String {
@@ -700,6 +813,114 @@ mod tests {
         assert!(*first.cancel.borrow());
         assert!(!*second.cancel.borrow());
         assert!(!*third.cancel.borrow());
+    }
+
+    // ------------------------------------------------------------ meeting audio
+
+    const MEETING: &str = "9F1C2E6A-0000-4000-8000-000000000001";
+
+    /// A link state with one meeting in its library and a recordings folder of its own.
+    fn audio_state() -> (Arc<LinkState>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("zone-link-audio-{}", paths::new_uuid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut db = Db::open_in_memory().unwrap();
+        let meeting = Item::from_json(&json!({ "id": MEETING, "kind": "meeting", "created_at": 1.0, "updated_at": 2.0, "text": "Ada: hello" })).unwrap();
+        db.apply_items(&[meeting], &Delivery { carrier: Carrier::Link, device_id: Some("PHONE"), received_at: 3.0 }).unwrap();
+        let state = LinkState::new(Arc::new(Mutex::new(db)), "desk".to_string(), Some(AudioStore::open(&dir).unwrap()));
+        (state, dir)
+    }
+
+    fn mp4(bytes: usize) -> Vec<u8> {
+        let mut file = vec![0, 0, 0, 12];
+        file.extend_from_slice(b"ftypM4A ");
+        file.extend((0..bytes.saturating_sub(12)).map(|i| (i * 31 % 251) as u8));
+        file
+    }
+
+    fn offer_frame(file: &[u8]) -> Value {
+        json!({ "t": "audio_offer", "id": MEETING, "bytes": file.len(), "sha256": audio::sha256_hex(file), "mime": "audio/mp4", "duration_s": 4.0 })
+    }
+
+    #[tokio::test]
+    async fn a_recording_is_offered_sent_in_pieces_and_acked_when_whole() {
+        let (state, dir) = audio_state();
+        let phone = Some("PHONE".to_string());
+        assert_eq!(audio_held(&state, phone.clone()).await.unwrap(), json!({ "t": "audio_held", "held": {}, "partial": {} }));
+        let file = mp4(3_000);
+        let (ready, receiving) = audio_offer(&state, &offer_frame(&file), phone.clone()).await.unwrap();
+        assert_eq!(ready, json!({ "t": "audio_ready", "id": MEETING, "offset": 0 }));
+        let piece = |offset: usize, end: usize| json!({ "t": "audio_chunk", "id": MEETING, "offset": offset, "data": audio::encode_base64(&file[offset..end]) });
+        let (ack, kept, done) = audio_chunk(&state, &piece(0, 2_000), receiving.as_ref()).await.unwrap();
+        assert_eq!((ack, kept, done), (json!({ "t": "audio_ack", "id": MEETING, "offset": 2_000 }), 2_000, false));
+        let (ack, kept, done) = audio_chunk(&state, &piece(2_000, 3_000), receiving.as_ref()).await.unwrap();
+        assert_eq!((ack, kept, done), (json!({ "t": "audio_ack", "id": MEETING, "done": true }), 1_000, true));
+        let held = audio_held(&state, phone.clone()).await.unwrap();
+        assert_eq!(held["held"][MEETING], audio::sha256_hex(&file));
+        // Offered again it is already here, and this session receives nothing.
+        let (ready, receiving) = audio_offer(&state, &offer_frame(&file), phone).await.unwrap();
+        assert_eq!((ready, receiving), (json!({ "t": "audio_ready", "id": MEETING, "done": true }), None));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn pieces_that_cannot_be_trusted_are_refused_and_change_nothing() {
+        let (state, dir) = audio_state();
+        let phone = Some("PHONE".to_string());
+        let file = mp4(3_000);
+        let good = json!({ "t": "audio_chunk", "id": MEETING, "offset": 0, "data": audio::encode_base64(&file) });
+        // A piece before any offer.
+        let (ack, kept, done) = audio_chunk(&state, &good, None).await.unwrap();
+        assert_eq!((ack, kept, done), (json!({ "t": "audio_ack", "id": MEETING, "error": "no_offer", "offset": 0 }), 0, false));
+        // An offer that is not one: another mime, no hash, a size that is not a number.
+        for bad in [
+            json!({ "t": "audio_offer", "id": MEETING, "bytes": 10, "sha256": "ab".repeat(32), "mime": "text/html" }),
+            json!({ "t": "audio_offer", "id": MEETING, "bytes": 10, "mime": "audio/mp4" }),
+            json!({ "t": "audio_offer", "id": MEETING, "bytes": "ten", "sha256": "ab".repeat(32), "mime": "audio/mp4" }),
+            json!({ "t": "audio_offer", "id": { "a": 1 }, "bytes": 10, "sha256": "ab".repeat(32), "mime": "audio/mp4" }),
+        ] {
+            let (ready, receiving) = audio_offer(&state, &bad, phone.clone()).await.unwrap();
+            assert_eq!((ready["refused"].as_str(), receiving), (Some("bad_offer"), None), "{bad}");
+        }
+        // An id that is a path is refused before anything is looked up.
+        let path = json!({ "t": "audio_offer", "id": "../../../zone.db", "bytes": 10, "sha256": "ab".repeat(32), "mime": "audio/mp4" });
+        assert_eq!(audio_offer(&state, &path, phone.clone()).await.unwrap().0["refused"], "bad_offer");
+        // Too large, and another phone's meeting.
+        let large = json!({ "t": "audio_offer", "id": MEETING, "bytes": audio::MAX_BYTES + 1, "sha256": "ab".repeat(32), "mime": "audio/mp4" });
+        assert_eq!(audio_offer(&state, &large, phone.clone()).await.unwrap().0["refused"], "too_large");
+        assert_eq!(audio_offer(&state, &offer_frame(&file), Some("OTHER-PHONE".to_string())).await.unwrap().0["refused"], "unknown_item");
+
+        let (_, receiving) = audio_offer(&state, &offer_frame(&file), phone.clone()).await.unwrap();
+        let receiving = receiving.unwrap();
+        // A piece for another meeting than the one offered, data that is not base64, no
+        // offset, a negative offset, no data.
+        let other = json!({ "t": "audio_chunk", "id": "9F1C2E6A-0000-4000-8000-000000000002", "offset": 0, "data": audio::encode_base64(&file) });
+        assert_eq!(audio_chunk(&state, &other, Some(&receiving)).await.unwrap().0["error"], "no_offer");
+        for bad in [
+            json!({ "t": "audio_chunk", "id": MEETING, "offset": 0, "data": "not base64 at all!" }),
+            json!({ "t": "audio_chunk", "id": MEETING, "data": audio::encode_base64(&file) }),
+            json!({ "t": "audio_chunk", "id": MEETING, "offset": -1, "data": audio::encode_base64(&file) }),
+            json!({ "t": "audio_chunk", "id": MEETING, "offset": 0 }),
+            json!({ "t": "audio_chunk", "id": MEETING, "offset": 0, "data": 7 }),
+        ] {
+            let (ack, kept, done) = audio_chunk(&state, &bad, Some(&receiving)).await.unwrap();
+            assert_eq!((ack, kept, done), (json!({ "t": "audio_ack", "id": MEETING, "error": "bad_chunk" }), 0, false), "{bad}");
+        }
+        // A piece at the wrong place says where the file stands.
+        let skipped = json!({ "t": "audio_chunk", "id": MEETING, "offset": 500, "data": audio::encode_base64(&file[500..]) });
+        assert_eq!(audio_chunk(&state, &skipped, Some(&receiving)).await.unwrap().0, json!({ "t": "audio_ack", "id": MEETING, "error": "offset", "offset": 0 }));
+        // None of it left a byte behind, and the right pieces still arrive after all of it.
+        assert_eq!(std::fs::metadata(dir.join("audio").join(format!("{MEETING}.part"))).unwrap().len(), 0);
+        assert!(audio_chunk(&state, &good, Some(&receiving)).await.unwrap().2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_zone_that_keeps_no_audio_holds_nothing_to_send_to() {
+        let state = LinkState::new(Arc::new(Mutex::new(Db::open_in_memory().unwrap())), "desk".to_string(), None);
+        // The session never calls these without a store (see `exchange`); they fail closed.
+        assert!(audio_held(&state, None).await.is_err());
+        assert!(audio_offer(&state, &json!({}), None).await.is_err());
+        assert!(audio_chunk(&state, &json!({}), None).await.is_err());
     }
 
     #[test]
