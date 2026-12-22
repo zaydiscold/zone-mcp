@@ -195,18 +195,33 @@ fn built_in_skill(access: &Access) -> Skill {
     Skill::new(SKILL_URI, frontmatter, SkillResources::Files(files))
 }
 
+/// Where the agents switch stood when the client last heard of each list: when it was told the
+/// list changed, or when it read the list. One per list, because a client that reads its tools
+/// again has not read its prompts again.
+struct Told {
+    tools: AtomicBool,
+    prompts: AtomicBool,
+    resources: AtomicBool,
+    templates: AtomicBool,
+}
+
+impl Told {
+    fn new(on: bool) -> Self {
+        Self { tools: AtomicBool::new(on), prompts: AtomicBool::new(on), resources: AtomicBool::new(on), templates: AtomicBool::new(on) }
+    }
+}
+
 pub struct ZoneServer {
     db: Arc<Mutex<Db>>,
     /// Whether this server may flag items, and which items it shows (see scope.rs).
     access: Access,
-    /// The switch as the client was last told it.
-    told_on: Arc<AtomicBool>,
+    told: Arc<Told>,
 }
 
 impl ZoneServer {
     pub fn new(db: Db, access: Access) -> Self {
         let on = agents::enabled(&db);
-        Self { db: Arc::new(Mutex::new(db)), access, told_on: Arc::new(AtomicBool::new(on)) }
+        Self { db: Arc::new(Mutex::new(db)), access, told: Arc::new(Told::new(on)) }
     }
 
     /// Whether agents may use the library right now. Read on every request.
@@ -214,8 +229,8 @@ impl ZoneServer {
         self.db.lock().map(|db| agents::enabled(&db)).unwrap_or(false)
     }
 
-    fn tool_list(&self) -> Vec<Tool> {
-        if !self.agents_on() {
+    fn tool_list(&self, on: bool) -> Vec<Tool> {
+        if !on {
             return vec![off_tool()];
         }
         tools::definitions(&self.access)
@@ -291,31 +306,16 @@ impl ServerHandler for ZoneServer {
 
     /// Starts the watcher that tells the client when the agents switch changes.
     async fn on_initialized(&self, context: NotificationContext<RoleServer>) {
-        let (db, told_on, peer) = (self.db.clone(), self.told_on.clone(), context.peer);
+        let (db, told, peer) = (self.db.clone(), self.told.clone(), context.peer);
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(WATCH_EVERY).await;
                 let Ok(on) = db.lock().map(|db| agents::enabled(&db)) else { return };
-                if told_on.load(Ordering::SeqCst) == on {
-                    continue;
-                }
-                // Tell the client first. Remembering the new position before it has heard
-                // it means a failed notification is never retried, and the client keeps
-                // the old tool list until it is restarted.
-                let mut reached = false;
-                for attempt in 0..3 {
-                    if attempt > 0 {
-                        tokio::time::sleep(Duration::from_millis(200)).await;
-                    }
-                    if peer.notify_tool_list_changed().await.is_ok()
-                        && peer.notify_prompt_list_changed().await.is_ok()
-                        && peer.notify_resource_list_changed().await.is_ok()
-                    {
-                        reached = true;
-                        break;
-                    }
-                }
-                if !remember_switch(&told_on, on, reached) {
+                // One message covers both lists of resources: MCP has no other for templates.
+                if !(tell(&[&told.tools], on, || peer.notify_tool_list_changed()).await
+                    && tell(&[&told.prompts], on, || peer.notify_prompt_list_changed()).await
+                    && tell(&[&told.resources, &told.templates], on, || peer.notify_resource_list_changed()).await)
+                {
                     return;
                 }
             }
@@ -327,7 +327,9 @@ impl ServerHandler for ZoneServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        Ok(ListToolsResult::with_all_items(self.tool_list()))
+        let on = self.agents_on();
+        self.told.tools.store(on, Ordering::SeqCst);
+        Ok(ListToolsResult::with_all_items(self.tool_list(on)))
     }
 
     async fn list_prompts(
@@ -335,7 +337,9 @@ impl ServerHandler for ZoneServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListPromptsResult, ErrorData> {
-        let list = if self.agents_on() { prompt_list(&self.access) } else { Vec::new() };
+        let on = self.agents_on();
+        self.told.prompts.store(on, Ordering::SeqCst);
+        let list = if on { prompt_list(&self.access) } else { Vec::new() };
         Ok(ListPromptsResult::with_all_items(list))
     }
 
@@ -369,7 +373,9 @@ impl ServerHandler for ZoneServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, ErrorData> {
-        if !self.agents_on() {
+        let on = self.agents_on();
+        self.told.resources.store(on, Ordering::SeqCst);
+        if !on {
             return Ok(ListResourcesResult::default());
         }
         let list = resources::listed(&self.access.scope)
@@ -384,7 +390,9 @@ impl ServerHandler for ZoneServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListResourceTemplatesResult, ErrorData> {
-        if !self.agents_on() {
+        let on = self.agents_on();
+        self.told.templates.store(on, Ordering::SeqCst);
+        if !on {
             return Ok(ListResourceTemplatesResult::default());
         }
         let list = resources::TEMPLATES
@@ -439,7 +447,7 @@ impl ServerHandler for ZoneServer {
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
-        self.tool_list().into_iter().find(|tool| tool.name == name)
+        self.tool_list(self.agents_on()).into_iter().find(|tool| tool.name == name)
     }
 
     async fn call_tool(
@@ -470,6 +478,30 @@ impl ServerHandler for ZoneServer {
         };
         Ok(result.into())
     }
+}
+
+/// Tells the client that lists it heard of with the switch in another position have changed.
+/// Returns false when it cannot be told. The new position is remembered only once it has been:
+/// remembered first, a message that failed would never be sent again, and the client would keep
+/// the old list until it is restarted.
+async fn tell<F, E>(lists: &[&AtomicBool], on: bool, send: impl Fn() -> F) -> bool
+where
+    F: Future<Output = std::result::Result<(), E>>,
+{
+    if lists.iter().all(|told| told.load(Ordering::SeqCst) == on) {
+        return true;
+    }
+    let mut reached = false;
+    for attempt in 0..3 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        reached = send().await.is_ok();
+        if reached {
+            break;
+        }
+    }
+    lists.iter().all(|told| remember_switch(told, on, reached))
 }
 
 /// Remembers `now` only after the client was told. Returns false when it was not told,
@@ -506,6 +538,25 @@ mod tests {
         assert!(remember_switch(&told, false, true));
         assert!(!told.load(Ordering::SeqCst));
         assert!(remember_switch(&told, false, false), "nothing to say when the client already has this position");
+    }
+
+    #[tokio::test]
+    async fn one_message_covers_every_list_it_is_about() {
+        let (resources, templates) = (AtomicBool::new(true), AtomicBool::new(false));
+        let sent = std::sync::atomic::AtomicUsize::new(0);
+        let send = || {
+            sent.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(Ok::<(), ()>(()))
+        };
+        // The client read the templates while the switch was off and still has the resources
+        // from before: reading one must not hide that the other is out of date.
+        assert!(tell(&[&resources, &templates], false, send).await);
+        assert_eq!((resources.load(Ordering::SeqCst), templates.load(Ordering::SeqCst), sent.load(Ordering::SeqCst)), (false, false, 1));
+        assert!(tell(&[&resources, &templates], false, send).await);
+        assert_eq!(sent.load(Ordering::SeqCst), 1, "nothing new to say");
+        // A client that cannot be told: the watcher stops.
+        assert!(!tell(&[&resources, &templates], true, || std::future::ready(Err::<(), ()>(()))).await);
+        assert!(!resources.load(Ordering::SeqCst));
     }
 
     #[test]

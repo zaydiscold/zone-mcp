@@ -1,0 +1,27 @@
+[
+  {
+    "name": "Reading a list does not note where the switch stood, so two flips between looks go unseen",
+    "replace": [["  /\\ told' = [told EXCEPT ![l] = on]\n", "  /\\ UNCHANGED told\n"]],
+    "expect": "DriftIsDetectable"
+  },
+  {
+    "name": "One note for every list: reading the tools hides that the prompts are out of date",
+    "replace": [["  /\\ told' = [told EXCEPT ![l] = on]\n", "  /\\ told' = [k \\in Lists |-> on]\n"]],
+    "expect": "DriftIsDetectable"
+  },
+  {
+    "name": "Resources and templates share one note: reading the templates hides stale resources",
+    "replace": [
+      [
+        "  /\\ told' = [told EXCEPT ![l] = on]\n",
+        "  /\\ told' = IF l = \"templates\" THEN [told EXCEPT ![\"templates\"] = on, ![\"resources\"] = on] ELSE [told EXCEPT ![l] = on]\n"
+      ]
+    ],
+    "expect": "DriftIsDetectable"
+  },
+  {
+    "name": "The new position is noted before the message is known to be sent",
+    "replace": [["  /\\ told' = IF sent THEN [l \\in Lists |-> IF l \\in Covers(m) THEN on ELSE told[l]] ELSE told\n", "  /\\ told' = [l \\in Lists |-> IF l \\in Covers(m) THEN on ELSE told[l]]\n"]],
+    "expect": "DriftIsDetectable"
+  }
+]
