@@ -297,6 +297,15 @@ table.month { width: 100%; border-collapse: separate; border-spacing: 0 2px; tab
 .turn p { margin: 0; font-size: 15.5px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
 /* Speakers are told apart by name, as in the app; only you are in the accent. */
 .turn.me { --sc: var(--accent-text); }
+/* A meeting's recording: the player stays in view while the transcript scrolls under it. Each
+   turn's time is a button that plays from there, and the turn being heard is marked. */
+.player { position: sticky; top: var(--bar); z-index: 4; display: flex; align-items: center; gap: 12px; margin: -6px 0 12px; padding: 10px 0; background: var(--paper); border-bottom: 1px solid var(--rule); }
+.player audio { flex: 1 1 auto; min-width: 0; width: 100%; height: 36px; }
+.audionote { margin: -8px 0 14px; color: var(--quiet); font-size: 12.5px; }
+.turn .sp button.at { display: block; padding: 0; font-size: 12px; font-weight: 400; font-variant-numeric: tabular-nums; color: var(--quiet); text-decoration: underline; text-decoration-color: var(--rule-strong); text-underline-offset: 3px; cursor: pointer; }
+.turn .sp button.at:hover, .turn.now .sp button.at { color: var(--accent-text); text-decoration-color: currentColor; }
+.turn.now { box-shadow: -14px 0 0 var(--paper), -17px 0 0 var(--accent); }
+.turn.now p { color: var(--ink); }
 .doc .body { font-size: 16.5px; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; }
 
 /* Statistics and settings: flat cards with serif figures. */
@@ -394,6 +403,7 @@ pre.preview { margin: 0; height: 240px; overflow: auto; padding: 12px 14px; bord
   .fig { flex: 1 1 33%; border-bottom: 1px solid var(--rule); }
   .fig.chart { flex-basis: 100%; }
   .turn { grid-template-columns: minmax(0, 1fr); }
+  .turn.now { box-shadow: -8px 0 0 var(--paper), -11px 0 0 var(--accent); }
   .vhead h1, .doc h1 { font-size: 26px; }
   .search { flex-basis: 120px; }
   .navword, #keysOpen { display: none; }
@@ -562,7 +572,7 @@ pre.preview { margin: 0; height: 240px; overflow: auto; padding: 12px 14px; bord
   };
   // What is on screen: the route, the status, the items drawn (by id), the selection.
   const R = { view: "home", arg: "", p: {} };
-  const S = { status: null, revision: null, phone: store.get("phone", ""), items: new Map(), sel: new Set(), cur: null, known: new Set(), arrivals: false, scope: null };
+  const S = { status: null, revision: null, phone: store.get("phone", ""), items: new Map(), sel: new Set(), cur: null, known: new Set(), arrivals: false, scope: null, rec: null };
   let seq = 0;
 
   async function api(path, body) {
@@ -721,6 +731,7 @@ pre.preview { margin: 0; height: 240px; overflow: auto; padding: 12px 14px; bord
     const fresh = S.lastView !== R.view + "/" + R.arg;
     const viewEl = $("view");
     viewEl.replaceChildren(node);
+    placePlayer();
     if (fresh) { viewEl.classList.remove("settled"); void viewEl.offsetWidth; viewEl.classList.add("settled"); }
     document.querySelectorAll("[data-scroll]").forEach((el) => { if (kept[el.dataset.scroll]) el.scrollTop = kept[el.dataset.scroll]; });
     if (fresh) { window.scrollTo(0, 0); clearSelection(); }
@@ -1082,17 +1093,105 @@ pre.preview { margin: 0; height: 240px; overflow: auto; padding: 12px 14px; bord
       btn("button", "Copy as Markdown", async () => { await copyText((await api("/api/export?" + new URLSearchParams({ ids: item.id, format: "md" }))).content); toast("Copied as Markdown."); }),
       btn("button", [icon("out"), "Export"], () => openExport({ ids: [item.id] })), done,
       btn("button danger", [icon("trash"), "Remove"], () => removeItems([item.id]), { title: "Remove from this computer. Nothing is deleted on your iPhone." }));
+    // The meeting's recording, when the phone sent it. Its player is one element kept
+    // across redraws (see placePlayer), so a redraw never stops what is playing.
+    const audio = meeting && item.audio ? item.audio : null;
+    const plays = !!(audio && audio.version);
+    const timed = plays && !!item.turns && item.turns.some((turn) => typeof turn.start === "number");
+    const rec = plays ? { id: item.id, version: audio.version, turns: [] } : null;
     let body;
     if (meeting && item.turns && item.turns.length) {
-          body = h("div", null, item.turns.map((turn) => h("div", { class: "turn" + (/^(me|you)$/i.test(turn.speaker || "") ? " me" : "") },
-        h("div", { class: "sp" }, turn.speaker || "", turn.at ? h("small", null, turn.at) : null), h("p", null, turn.text))));
+      body = h("div", null, item.turns.map((turn) => {
+        const jump = plays && typeof turn.start === "number";
+        const row = h("div", { class: "turn" + (/^(me|you)$/i.test(turn.speaker || "") ? " me" : "") },
+          h("div", { class: "sp" }, turn.speaker || "",
+            !turn.at ? null : jump ? btn("at", turn.at, () => playFrom(turn.start), { title: "Play from here", "aria-label": "Play from " + turn.at + (turn.speaker ? ", " + turn.speaker : "") }) : h("small", null, turn.at)),
+          h("p", null, turn.text));
+        if (jump) rec.turns.push({ start: turn.start, row });
+        return row;
+      }));
     } else body = h("p", { class: "body" }, item.text || (meeting ? "No transcript has arrived for this meeting yet." : ""));
-    return h("article", { class: "doc kc-" + item.kind },
+    const arriving = audio && audio.arriving ? "The recording is arriving from your iPhone: " + megabytes(audio.arriving.received) + " of " + megabytes(audio.arriving.bytes) + " so far." + (plays ? " Until it is all here, this is the earlier one." : "") : null;
+    const article = h("article", { class: "doc kc-" + item.kind },
       h("a", { class: "textbutton back", href: meeting ? href("meetings") : href(item.kind === "note" ? "notes" : "history") }, icon("left"), meeting ? "Meetings" : item.kind === "note" ? "Notes" : "History"),
       h("h1", null, item.title || (meeting ? "Meeting" : KIND_ONE[item.kind] || item.kind)),
       h("div", { class: "facts" }, h("span", { class: "meta" }, kindTag(item), facts.map((f) => h("span", null, f)))),
-      tools, body);
+      tools,
+      plays ? h("div", { class: "player", id: "playerSlot" }) : null,
+      plays && !timed ? h("p", { class: "audionote" }, "This meeting came without the time of each turn, so the recording plays from wherever you move it to, and the turns have no play buttons. That happens when a meeting is too long for its times to travel with its words.") : null,
+      arriving ? h("p", { class: "audionote", "aria-live": "polite" }, arriving) : null,
+      body);
+    // Read by placePlayer once this is what is on screen.
+    article.rec = rec;
+    return article;
   };
+
+  // ---------------------------------------------------------------- a meeting's recording
+
+  // One <audio> for the whole page. A redraw of the open meeting (the phone changed a title,
+  // another item arrived) builds new rows and moves this same element into them, so the
+  // recording keeps playing. It is made the first time a meeting has a recording.
+  const P = { audio: null, id: null, version: null, now: null };
+  const megabytes = (bytes) => (bytes / 1048576 < 10 ? (bytes / 1048576).toFixed(1) : Math.round(bytes / 1048576)) + " MB";
+  // How long before a turn's first word playback starts, so the word itself is not clipped.
+  const LEAD_IN_S = 0.25;
+  function player() {
+    if (P.audio) return P.audio;
+    P.audio = h("audio", { controls: true, preload: "metadata", "aria-label": "The meeting's recording" });
+    for (const name of ["timeupdate", "seeked", "play"]) P.audio.addEventListener(name, markTurn);
+    P.audio.addEventListener("error", () => { if (P.audio.getAttribute("src")) toast("The recording could not be played."); });
+    return P.audio;
+  }
+  // Called after every draw: puts the player where the open meeting wants it, or stops it
+  // when what is on screen is not a meeting with a recording.
+  function placePlayer() {
+    const slot = $("playerSlot"), rec = slot ? slot.closest("article").rec : null;
+    S.rec = rec;
+    if (!rec) { stopPlayer(); return; }
+    const audio = player(), playing = !audio.paused;
+    if (P.id !== rec.id || P.version !== rec.version) {
+      // The version is in the address, so a recording that was replaced is fetched again.
+      audio.src = "/api/audio?" + new URLSearchParams({ id: rec.id, v: rec.version });
+      P.id = rec.id; P.version = rec.version;
+    }
+    slot.append(audio);
+    // A browser may pause an element that was moved. Nothing but the move happened, so go on.
+    if (playing) setTimeout(() => { if (audio.paused && P.id === rec.id) audio.play().catch(() => {}); }, 0);
+    P.now = null;
+    markTurn();
+  }
+  function stopPlayer() {
+    if (!P.audio || !P.id) return;
+    P.audio.pause();
+    P.audio.removeAttribute("src");
+    P.audio.load();
+    P.audio.remove();
+    P.id = P.version = P.now = null;
+  }
+  function playFrom(start) {
+    const audio = player();
+    audio.currentTime = Math.max(0, start - LEAD_IN_S);
+    audio.play().catch(() => toast("The recording could not be played."));
+  }
+  // Marks the turn being heard: the last one that has started. Nothing is marked before the
+  // recording is first played.
+  function markTurn() {
+    const rec = S.rec, audio = P.audio;
+    if (!rec || !audio || P.id !== rec.id) return;
+    let row = null;
+    if (!audio.paused || audio.currentTime > 0) {
+      const t = audio.currentTime + 0.05;
+      let low = 0, high = rec.turns.length - 1;
+      while (low <= high) {
+        const mid = (low + high) >> 1;
+        if (rec.turns[mid].start <= t) { row = rec.turns[mid].row; low = mid + 1; } else high = mid - 1;
+      }
+    }
+    if (row === P.now) return;
+    if (P.now) { P.now.classList.remove("now"); P.now.removeAttribute("aria-current"); }
+    if (row) { row.classList.add("now"); row.setAttribute("aria-current", "true"); }
+    P.now = row;
+  }
 
   // ---------------------------------------------------------------- history
 

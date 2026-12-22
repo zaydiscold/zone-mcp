@@ -127,7 +127,8 @@ pub fn turns(row: &Row) -> Vec<Turn> {
             _ => turns.push(Turn { speaker, start, end, text: text.to_string() }),
         }
     };
-    match extra.get("segments").and_then(Value::as_array).filter(|segments| !segments.is_empty()) {
+    let rebuilt = extra.get("segments").and_then(Value::as_array).is_none_or(|segments| segments.is_empty()).then(|| timed_lines(row, &extra)).flatten();
+    match rebuilt.as_ref().or_else(|| extra.get("segments").and_then(Value::as_array).filter(|segments| !segments.is_empty())) {
         Some(segments) => {
             for segment in segments {
                 let speaker = segment.get("speaker").and_then(Value::as_str).map(one_line).filter(|s| !s.is_empty());
@@ -151,6 +152,41 @@ pub fn turns(row: &Row) -> Vec<Turn> {
         }
     }
     turns
+}
+
+/// The segments of a meeting too long for them to travel whole (PROTOCOL.md, "Items").
+///
+/// Such a meeting arrives with its words in `text`, one line per segment, and without
+/// `extra.segments`. A phone that can still says when each line was spoken, in a short form:
+/// `extra.segment_times` holds one `[start, end, speaker]` per line, where `speaker` is a
+/// place in `extra.segment_speakers` or `null`. This puts the two back together. It gives
+/// nothing unless there is exactly one time per line, so a line is never given another
+/// line's time.
+fn timed_lines(row: &Row, extra: &Value) -> Option<Vec<Value>> {
+    let times = extra.get("segment_times")?.as_array()?;
+    let names: Vec<&str> = extra.get("segment_speakers").and_then(Value::as_array).map(|names| names.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+    let lines: Vec<&str> = row.text.split('\n').collect();
+    if times.is_empty() || lines.len() != times.len() {
+        return None;
+    }
+    let mut segments = Vec::with_capacity(lines.len());
+    for (line, time) in lines.iter().zip(times) {
+        let time = time.as_array()?;
+        let start = time.first()?.as_f64().filter(|t| t.is_finite() && *t >= 0.0)?;
+        let end = time.get(1)?.as_f64().filter(|t| t.is_finite() && *t >= start)?;
+        let speaker = match time.get(2) {
+            None | Some(Value::Null) => None,
+            Some(place) => Some(*names.get(usize::try_from(place.as_u64()?).ok()?)?),
+        };
+        // The line starts with the speaker's name as the phone wrote it. A line that does
+        // not is not the line these times were made for.
+        let words = match speaker {
+            Some(name) => line.strip_prefix(name)?.strip_prefix(": ")?,
+            None => line,
+        };
+        segments.push(serde_json::json!({ "speaker": speaker, "start": start, "end": end, "text": words }));
+    }
+    Some(segments)
 }
 
 /// The people who speak in a meeting, in the order they first do.
@@ -435,6 +471,49 @@ mod tests {
         let text = render(&rows, &clock(), Format::Text, Order::Oldest, None);
         assert!(text.starts_with("NOTES\n=====\n") && text.contains("\n[x] Call the plumber\n") && !text.contains('*') && !text.contains('#'), "{text}");
         assert_eq!(file_name(&rows, &clock(), Format::Markdown), "zone-notes-2026-11-17.md");
+    }
+
+    #[test]
+    fn a_long_meeting_keeps_its_times_in_the_short_form() {
+        // A meeting too long for its segments to travel: the words, and one time per line.
+        let mut meeting = row(9, "meeting", 1_794_960_000.0, "Ada: hello there\nAda: and welcome\n(laughter)\nGrace Hopper: thank you: all");
+        meeting.extra = json!({
+            "segments_omitted": true,
+            "segment_speakers": ["Ada", "Grace Hopper"],
+            "segment_times": [[0.0, 2.0, 0], [2.0, 4.5, 0], [4.5, 5.0, null], [65.5, 70.0, 1]],
+        })
+        .to_string();
+        let got: Vec<(Option<String>, Option<f64>, Option<f64>, String)> = turns(&meeting).into_iter().map(|t| (t.speaker, t.start, t.end, t.text)).collect();
+        assert_eq!(
+            got,
+            vec![
+                (Some("Ada".to_string()), Some(0.0), Some(4.5), "hello there and welcome".to_string()),
+                (None, Some(4.5), Some(5.0), "(laughter)".to_string()),
+                (Some("Grace Hopper".to_string()), Some(65.5), Some(70.0), "thank you: all".to_string()),
+            ]
+        );
+        // Anything that does not fit exactly gives the lines without times, never wrong times.
+        let untimed = |extra: Value| {
+            let mut other = meeting.clone();
+            other.extra = extra.to_string();
+            let turns = turns(&other);
+            assert!(!turns.is_empty());
+            assert!(turns.iter().all(|t| t.start.is_none()), "{extra}");
+        };
+        // One time too few, a speaker that is not in the list, a line that is not that
+        // speaker's, a time that is not a number, an end before its start, no names at all.
+        untimed(json!({ "segment_speakers": ["Ada", "Grace Hopper"], "segment_times": [[0.0, 2.0, 0], [2.0, 4.5, 0], [4.5, 5.0, null]] }));
+        untimed(json!({ "segment_speakers": ["Ada"], "segment_times": [[0.0, 2.0, 0], [2.0, 4.5, 0], [4.5, 5.0, null], [65.5, 70.0, 1]] }));
+        untimed(json!({ "segment_speakers": ["Ada", "Grace Hopper"], "segment_times": [[0.0, 2.0, 1], [2.0, 4.5, 0], [4.5, 5.0, null], [65.5, 70.0, 1]] }));
+        untimed(json!({ "segment_speakers": ["Ada", "Grace Hopper"], "segment_times": [["0", 2.0, 0], [2.0, 4.5, 0], [4.5, 5.0, null], [65.5, 70.0, 1]] }));
+        untimed(json!({ "segment_speakers": ["Ada", "Grace Hopper"], "segment_times": [[3.0, 2.0, 0], [2.0, 4.5, 0], [4.5, 5.0, null], [65.5, 70.0, 1]] }));
+        untimed(json!({ "segment_times": [[0.0, 2.0, 0], [2.0, 4.5, 0], [4.5, 5.0, null], [65.5, 70.0, 1]] }));
+        untimed(json!({ "segment_speakers": ["Ada", "Grace Hopper"], "segment_times": [[0.0, 2.0, -1], [2.0, 4.5, 0], [4.5, 5.0, null], [65.5, 70.0, 1]] }));
+        // Whole segments, when a meeting has them, are what is read.
+        let mut whole = meeting.clone();
+        whole.extra = json!({ "segments": [{ "speaker": "Ada", "start": 1.0, "end": 2.0, "text": "only this" }], "segment_times": [[9.0, 9.5, null]] }).to_string();
+        assert_eq!(turns(&whole).len(), 1);
+        assert_eq!(turns(&whole)[0].start, Some(1.0));
     }
 
     #[test]

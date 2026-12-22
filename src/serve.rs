@@ -156,6 +156,7 @@ pub async fn run(options: Options) -> Result<std::process::ExitCode> {
         computer_name: computer_name.clone(),
         info: info.clone(),
         flash: crate::flash::worker::FlashWorker::start(db.clone()),
+        audio: Some(audio.clone()),
     });
     let web_task = tokio::spawn(web::serve(listener, web_state));
     let link_task = tokio::spawn(link::accept_loop(endpoint.clone(), LinkState::new(db.clone(), computer_name, keeps_audio().then(|| audio.clone()))));

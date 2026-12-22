@@ -17,8 +17,8 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, anyhow, bail};
-use http_body_util::{BodyExt, Full, Limited};
-use hyper::body::{Bytes, Incoming};
+use http_body_util::{BodyExt, Either, Full, Limited};
+use hyper::body::{Bytes, Frame, Incoming, SizeHint};
 use hyper::header::{self, HeaderValue};
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
@@ -26,6 +26,7 @@ use hyper_util::rt::TokioIo;
 use serde_json::{Map, Value, json};
 use tokio::net::TcpListener;
 
+use crate::audio::AudioStore;
 use crate::daemon_info::DaemonInfo;
 use crate::db::{ACCENTS, Cursor, Db, Device, Filter, FromPhone, Order, REMOVED_KEPT_SECONDS, Row};
 use crate::flash::color::{ColorRead, Rgb};
@@ -75,6 +76,8 @@ pub struct WebState {
     pub info: Arc<Mutex<DaemonInfo>>,
     /// The flash being received through the page, if any, on a thread of its own.
     pub flash: FlashWorker,
+    /// Meeting recordings phones sent, for the page to play. `None` serves none.
+    pub audio: Option<Arc<AudioStore>>,
 }
 
 /// Loads the web token, creating it the first time.
@@ -128,8 +131,25 @@ pub async fn serve(listener: TcpListener, state: Arc<WebState>) {
 }
 
 type Reply = Response<Full<Bytes>>;
+/// What goes to the browser: a reply held in memory, or part of a file read as it is sent.
+type Sent = Response<Either<Full<Bytes>, FileBody>>;
 
-async fn handle(request: Request<Incoming>, state: Arc<WebState>) -> Reply {
+async fn handle(request: Request<Incoming>, state: Arc<WebState>) -> Sent {
+    send(answer(request, state).await)
+}
+
+/// Gives a reply the body it is sent with. A reply that carries a [`FilePart`] is sent from
+/// its file, whatever body it was built with. A HEAD request gets the same headers and no
+/// body: hyper leaves the body of an answer to HEAD unsent.
+fn send(reply: Reply) -> Sent {
+    let (mut parts, body) = reply.into_parts();
+    match parts.extensions.remove::<FilePart>() {
+        Some(part) => Response::from_parts(parts, Either::Right(FileBody::new(part))),
+        None => Response::from_parts(parts, Either::Left(body)),
+    }
+}
+
+async fn answer(request: Request<Incoming>, state: Arc<WebState>) -> Reply {
     let nonce = paths::hex(&paths::random_bytes::<16>());
     let mut head = RequestHead::from(&request);
     // The Flash routes take a camera picture or the bytes of one frame. The page's own writes
@@ -162,6 +182,9 @@ pub struct RequestHead {
     pub origin: Option<String>,
     pub fetch_site: Option<String>,
     pub cookie: Option<String>,
+    /// `Range` and `If-Range`, which only the audio route reads.
+    pub range: Option<String>,
+    pub if_range: Option<String>,
     pub body: Bytes,
 }
 
@@ -176,6 +199,8 @@ impl RequestHead {
             origin: header(header::ORIGIN),
             fetch_site: request.headers().get("sec-fetch-site").and_then(|v| v.to_str().ok()).map(str::to_string),
             cookie: header(header::COOKIE),
+            range: header(header::RANGE),
+            if_range: header(header::IF_RANGE),
             body: Bytes::new(),
         }
     }
@@ -259,7 +284,10 @@ pub fn route(head: &RequestHead, state: &WebState, nonce: &str) -> Reply {
         }
         "/api/status" if get => guarded(head, state, |db| status(db, state)),
         "/api/items" if get => guarded(head, state, |db| items(db, &head.query)),
-        "/api/item" if get => guarded(head, state, |db| item(db, &head.query)),
+        "/api/item" if get => guarded(head, state, |db| item(db, &head.query, state.audio.as_deref())),
+        // A meeting's recording. Under /api/ like the words, so the same three checks apply:
+        // the Host, no other site as the Origin, and the session cookie.
+        "/api/audio" if get => audio(head, state),
         "/api/stats" if get => guarded(head, state, |db| stats(db, &head.query)),
         "/api/export" if get => guarded(head, state, |db| export(db, &head.query)),
         "/api/settings" if get => guarded(head, state, |db| settings(db, state)),
@@ -298,7 +326,7 @@ pub fn route(head: &RequestHead, state: &WebState, nonce: &str) -> Reply {
         "/api/flash/reset" if post => flash_reply(head, state, FlashWorker::reset),
         // The font holds nothing private, so the locked page can use it too.
         "/font/zone-serif.woff2" if get => font(),
-        "/" | "/flash" | "/font/zone-serif.woff2" | "/api/status" | "/api/items" | "/api/item" | "/api/pair" | "/api/flash/status" | "/api/flash/picture"
+        "/" | "/flash" | "/font/zone-serif.woff2" | "/api/status" | "/api/items" | "/api/item" | "/api/audio" | "/api/pair" | "/api/flash/status" | "/api/flash/picture"
         | "/api/flash/frame" | "/api/flash/reset" | "/api/stats" | "/api/export" | "/api/settings" | "/api/removed" | "/api/agents" | "/api/update"
         | "/api/done" | "/api/remove" | "/api/restore" | "/api/phone" | "/api/unpair" => text(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed."),
         _ => text(StatusCode::NOT_FOUND, "Not found."),
@@ -657,7 +685,7 @@ fn items(db: &mut Db, query: &HashMap<String, String>) -> Result<Value> {
 }
 
 /// One item in full. A meeting comes with its turns.
-fn item(db: &mut Db, query: &HashMap<String, String>) -> Result<Value> {
+fn item(db: &mut Db, query: &HashMap<String, String>, audio: Option<&AudioStore>) -> Result<Value> {
     let id = query.get("id").context("id is required")?;
     let row = db.get(id)?.filter(|row| !row.deleted).context("no such item")?;
     let views = Views::new(db)?;
@@ -667,11 +695,191 @@ fn item(db: &mut Db, query: &HashMap<String, String>) -> Result<Value> {
     if row.kind == "meeting" {
         let turns: Vec<Value> = crate::export::turns(&row)
             .into_iter()
-            .map(|turn| json!({ "speaker": turn.speaker, "start": turn.start, "at": turn.start.map(crate::export::stamp), "text": turn.text }))
+            .map(|turn| json!({ "speaker": turn.speaker, "start": turn.start, "end": turn.end, "at": turn.start.map(crate::export::stamp), "text": turn.text }))
             .collect();
         view["turns"] = json!(turns);
+        // The meeting's recording, when the phone sent it: what the page needs to play it and
+        // to say how far one that is arriving has come. Never a path.
+        if let Some(about) = audio.and_then(|audio| audio.about(db, &row.id).ok().flatten()) {
+            view["audio"] = about;
+        }
     }
     Ok(view)
+}
+
+// -------------------------------------------------------------------- a meeting's recording
+
+/// The part of an open file a reply is sent from. It rides on the reply (see [`send`]), so
+/// the routes stay plain functions that tests can call.
+#[derive(Clone)]
+pub struct FilePart {
+    file: Arc<std::fs::File>,
+    start: u64,
+    length: u64,
+}
+
+/// A range of bytes asked of a file of `len` bytes (RFC 9110, section 14).
+#[derive(Debug, PartialEq, Eq)]
+enum Asked {
+    /// No range, one this server does not read (several ranges, another unit), or one that is
+    /// not well formed: the whole file is sent, as the RFC allows.
+    Whole,
+    /// These bytes, first and last, both inside the file.
+    Part(u64, u64),
+    /// A well formed range with nothing of the file in it.
+    Unsatisfiable,
+}
+
+fn asked_range(header: Option<&str>, len: u64) -> Asked {
+    let Some(spec) = header.map(str::trim).and_then(|h| h.strip_prefix("bytes=")).map(str::trim) else { return Asked::Whole };
+    let Some((first, last)) = spec.split_once('-') else { return Asked::Whole };
+    let number = |text: &str| -> Option<u64> {
+        // Digits only: `u64::from_str` would also take a sign.
+        if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) { None } else { text.parse().ok() }
+    };
+    match (first.trim(), last.trim()) {
+        // The last `n` bytes.
+        ("", suffix) => match number(suffix) {
+            Some(0) => Asked::Unsatisfiable,
+            Some(_) if len == 0 => Asked::Unsatisfiable,
+            Some(n) => Asked::Part(len.saturating_sub(n), len - 1),
+            None => Asked::Whole,
+        },
+        // From `first` to the end.
+        (first, "") => match number(first) {
+            Some(first) if first < len => Asked::Part(first, len - 1),
+            Some(_) => Asked::Unsatisfiable,
+            None => Asked::Whole,
+        },
+        (first, last) => match (number(first), number(last)) {
+            (Some(first), Some(last)) if first > last => Asked::Whole,
+            (Some(first), Some(_)) if first >= len => Asked::Unsatisfiable,
+            (Some(first), Some(last)) => Asked::Part(first, last.min(len - 1)),
+            _ => Asked::Whole,
+        },
+    }
+}
+
+/// `GET /api/audio?id=<meeting id>`: the meeting's recording, whole or the range asked for.
+/// Only for a meeting that is in the library now: one deleted on the phone or removed here
+/// is not served from that moment, whether or not its file has been cleared away yet.
+fn audio(head: &RequestHead, state: &WebState) -> Reply {
+    if !has_session(head, state) {
+        return json_reply(StatusCode::UNAUTHORIZED, &json!({ "error": "locked", "fix": "Run `zone open` to unlock this page." }));
+    }
+    let missing = || json_reply(StatusCode::NOT_FOUND, &json!({ "error": "no recording for that meeting" }));
+    let (Some(store), Some(id)) = (state.audio.as_ref(), head.query.get("id")) else { return missing() };
+    let playable = match store.playable(&state.db, &id.trim().to_ascii_uppercase()) {
+        Ok(Some(playable)) => playable,
+        Ok(None) => return missing(),
+        Err(_) => return json_reply(StatusCode::INTERNAL_SERVER_ERROR, &json!({ "error": "the library is unavailable" })),
+    };
+    let len = playable.recording.bytes;
+    // Names this exact file. A browser that resumes with `If-Range` and an older name is
+    // sent the whole new file, not a piece of it joined to a piece of the old one.
+    let tag = format!("\"{}\"", &playable.recording.sha256[..32]);
+    let range = match head.if_range.as_deref() {
+        Some(named) if named.trim() != tag => None,
+        _ => head.range.as_deref(),
+    };
+    let mut reply = Response::new(Full::new(Bytes::new()));
+    let headers = reply.headers_mut();
+    headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    let (start, length) = match asked_range(range, len) {
+        Asked::Whole => (0, len),
+        Asked::Part(first, last) => {
+            *reply.status_mut() = StatusCode::PARTIAL_CONTENT;
+            set_header(reply.headers_mut(), header::CONTENT_RANGE, &format!("bytes {first}-{last}/{len}"));
+            (first, last - first + 1)
+        }
+        Asked::Unsatisfiable => {
+            *reply.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
+            set_header(reply.headers_mut(), header::CONTENT_RANGE, &format!("bytes */{len}"));
+            return reply;
+        }
+    };
+    let headers = reply.headers_mut();
+    // The only kind of file the store keeps. With `nosniff` a browser plays it or nothing.
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(crate::audio::MIME));
+    set_header(headers, header::CONTENT_LENGTH, &length.to_string());
+    set_header(headers, header::ETAG, &tag);
+    reply.extensions_mut().insert(FilePart { file: Arc::new(playable.file), start, length });
+    reply
+}
+
+fn set_header(headers: &mut header::HeaderMap, name: header::HeaderName, value: &str) {
+    if let Ok(value) = HeaderValue::from_str(value) {
+        headers.insert(name, value);
+    }
+}
+
+/// How much of a file is read at a time while it is sent.
+const FILE_READ: u64 = 64 * 1024;
+
+/// Part of a file as a reply's body, read a piece at a time off the async threads, so a long
+/// recording is never held in memory and a slow browser holds nothing else up.
+pub struct FileBody {
+    file: Arc<std::fs::File>,
+    position: u64,
+    remaining: u64,
+    reading: Option<tokio::task::JoinHandle<std::io::Result<Vec<u8>>>>,
+}
+
+impl FileBody {
+    fn new(part: FilePart) -> Self {
+        FileBody { file: part.file, position: part.start, remaining: part.length, reading: None }
+    }
+}
+
+impl hyper::body::Body for FileBody {
+    type Data = Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<std::result::Result<Frame<Bytes>, std::io::Error>>> {
+        use std::future::Future;
+        use std::task::Poll;
+        loop {
+            if let Some(reading) = self.reading.as_mut() {
+                let joined = match std::pin::Pin::new(reading).poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(joined) => joined,
+                };
+                self.reading = None;
+                let piece = match joined.map_err(std::io::Error::other).and_then(|read| read) {
+                    Ok(piece) => piece,
+                    Err(error) => {
+                        self.remaining = 0;
+                        return Poll::Ready(Some(Err(error)));
+                    }
+                };
+                self.position += piece.len() as u64;
+                self.remaining -= piece.len() as u64;
+                return Poll::Ready(Some(Ok(Frame::data(Bytes::from(piece)))));
+            }
+            if self.remaining == 0 {
+                return Poll::Ready(None);
+            }
+            let (file, position, want) = (self.file.clone(), self.position, self.remaining.min(FILE_READ) as usize);
+            self.reading = Some(tokio::task::spawn_blocking(move || {
+                use std::io::{Read, Seek, SeekFrom};
+                let mut file = &*file;
+                file.seek(SeekFrom::Start(position))?;
+                let mut piece = vec![0u8; want];
+                // The length was promised in the headers. A file that ends early is an error,
+                // which closes the connection, and never a short body passed off as whole.
+                file.read_exact(&mut piece)?;
+                Ok(piece)
+            }));
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.remaining == 0 && self.reading.is_none()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(self.remaining)
+    }
 }
 
 fn stats(db: &mut Db, query: &HashMap<String, String>) -> Result<Value> {
@@ -1077,10 +1285,11 @@ fn status(db: &mut Db, state: &WebState) -> Result<Value> {
         // Changes whenever anything arrives or is marked, here or by an agent, so the page
         // knows to refresh.
         "revision": format!(
-            "{total}:{done}:{removed}:{}:{}:{}",
+            "{total}:{done}:{removed}:{}:{}:{}:{}",
             link_sync.unwrap_or(0.0),
             backup_sync.unwrap_or(0.0),
-            db.meta_f64("last_sync_flash")?.unwrap_or(0.0)
+            db.meta_f64("last_sync_flash")?.unwrap_or(0.0),
+            db.recordings_mark()?
         ),
     }))
 }
@@ -1118,6 +1327,7 @@ mod tests {
             info: Arc::new(Mutex::new(DaemonInfo::default())),
             // Long enough that every answer is given after its picture was taken in.
             flash: FlashWorker::start_waiting(db, std::time::Duration::from_secs(60)),
+            audio: None,
         }
     }
 
@@ -1131,6 +1341,8 @@ mod tests {
             origin: None,
             fetch_site: None,
             cookie: None,
+            range: None,
+            if_range: None,
             body: Bytes::new(),
         }
     }
@@ -1901,6 +2113,238 @@ mod tests {
         assert!(PAGE.contains("if (from > to) [from, to] = [to, from];"));
         // A link that names a phone no longer paired shows everything, it does not fail.
         assert!(PAGE.contains("S.status.phones.some((p) => p.id === R.p.phone)"));
+    }
+
+    // ------------------------------------------------------------ a meeting's recording
+
+    /// The first synthetic meeting (see fakephone.rs): a plain UUID, as the phone's ids are.
+    const MEETING: &str = "FA4E0000-0000-4000-8000-000000000031";
+
+    /// A state whose library has a meeting with a recording of `bytes` bytes, and the bytes.
+    fn state_with_recording(bytes: usize) -> (WebState, Vec<u8>, std::path::PathBuf) {
+        let mut state = state();
+        let dir = std::env::temp_dir().join(format!("zone-web-audio-{}", paths::new_uuid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = AudioStore::open(&dir).unwrap();
+        let file = crate::audio::sample_file(bytes, 7);
+        let sha256 = crate::audio::sha256_hex(&file);
+        let offer = crate::audio::Offer { id: MEETING.to_string(), bytes: bytes as u64, sha256: sha256.clone(), duration_s: Some(9.0) };
+        let sender = crate::audio::Sender { device_id: None, carrier: "link" };
+        assert_eq!(store.offer(&state.db, &offer, sender, 10.0).unwrap(), crate::audio::Ready::From(0));
+        assert_eq!(store.chunk(&state.db, MEETING, &sha256, 0, &file, 11.0).unwrap(), crate::audio::Stored::Done);
+        state.audio = Some(store);
+        (state, file, dir)
+    }
+
+    fn audio_head(state: &WebState, method: Method, range: Option<&str>) -> RequestHead {
+        let mut head = with_cookie(head(method, &format!("/api/audio?id={MEETING}")), state);
+        head.range = range.map(str::to_string);
+        head
+    }
+
+    /// The reply as the browser gets it: with the headers every reply has, and its body read
+    /// from the file the way the server sends it.
+    fn sent(reply: Reply) -> (StatusCode, header::HeaderMap, Vec<u8>) {
+        let reply = send(secure(reply, "nonce"));
+        let (parts, body) = reply.into_parts();
+        let bytes = tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(body.collect()).unwrap().to_bytes();
+        (parts.status, parts.headers, bytes.to_vec())
+    }
+
+    #[test]
+    fn ranges_are_read_as_the_rfc_says() {
+        let len = 1000;
+        for (header, want) in [
+            (None, Asked::Whole),
+            (Some("bytes=0-499"), Asked::Part(0, 499)),
+            (Some("bytes=500-999"), Asked::Part(500, 999)),
+            (Some("bytes=0-0"), Asked::Part(0, 0)),
+            (Some("bytes=999-999"), Asked::Part(999, 999)),
+            // A last byte past the end means up to the end.
+            (Some("bytes=900-5000"), Asked::Part(900, 999)),
+            // Open ended, and the last n bytes.
+            (Some("bytes=0-"), Asked::Part(0, 999)),
+            (Some("bytes=250-"), Asked::Part(250, 999)),
+            (Some("bytes=-1"), Asked::Part(999, 999)),
+            (Some("bytes=-300"), Asked::Part(700, 999)),
+            (Some("bytes=-5000"), Asked::Part(0, 999)),
+            (Some(" bytes = 1-2"), Asked::Whole),
+            (Some("bytes= 10 - 20 "), Asked::Part(10, 20)),
+            // Nothing of the file in it.
+            (Some("bytes=1000-"), Asked::Unsatisfiable),
+            (Some("bytes=1000-1001"), Asked::Unsatisfiable),
+            (Some("bytes=99999999999999999-"), Asked::Unsatisfiable),
+            (Some("bytes=-0"), Asked::Unsatisfiable),
+            // Not well formed, another unit, or several ranges: the whole file.
+            (Some("bytes=500-100"), Asked::Whole),
+            (Some("bytes=abc-"), Asked::Whole),
+            (Some("bytes=-"), Asked::Whole),
+            (Some("bytes=+5-10"), Asked::Whole),
+            (Some("bytes=5"), Asked::Whole),
+            (Some("bytes=99999999999999999999999999-"), Asked::Whole),
+            (Some("items=0-5"), Asked::Whole),
+            (Some("bytes=0-5,10-15"), Asked::Whole),
+            (Some(""), Asked::Whole),
+        ] {
+            assert_eq!(asked_range(header, len), want, "{header:?}");
+        }
+        assert_eq!(asked_range(Some("bytes=0-"), 0), Asked::Unsatisfiable);
+        assert_eq!(asked_range(Some("bytes=-5"), 0), Asked::Unsatisfiable);
+    }
+
+    #[test]
+    fn a_recording_is_served_whole_and_in_ranges() {
+        let (state, file, dir) = state_with_recording(200_000);
+        let len = file.len();
+        let get = |range: Option<&str>| sent(route(&audio_head(&state, Method::GET, range), &state, "n"));
+
+        let (status, headers, body) = get(None);
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, file);
+        assert_eq!(headers[header::CONTENT_TYPE], "audio/mp4");
+        assert_eq!(headers[header::CONTENT_LENGTH], len.to_string().as_str());
+        assert_eq!(headers[header::ACCEPT_RANGES], "bytes");
+        assert!(headers.get(header::CONTENT_RANGE).is_none());
+        // Private audio is not left in the browser's cache, is played as audio or not at all,
+        // and no other site can embed it.
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(headers["cross-origin-resource-policy"], "same-origin");
+        let tag = headers[header::ETAG].to_str().unwrap().to_string();
+        assert_eq!(tag, format!("\"{}\"", &crate::audio::sha256_hex(&file)[..32]));
+
+        for (range, first, last) in [
+            ("bytes=0-0", 0usize, 0usize),
+            ("bytes=100-199", 100, 199),
+            ("bytes=65535-65537", 65535, 65537),
+            ("bytes=150000-", 150_000, len - 1),
+            ("bytes=-500", len - 500, len - 1),
+            ("bytes=199000-900000", 199_000, len - 1),
+            ("bytes=0-", 0, len - 1),
+        ] {
+            let (status, headers, body) = get(Some(range));
+            assert_eq!(status, StatusCode::PARTIAL_CONTENT, "{range}");
+            assert_eq!(headers[header::CONTENT_RANGE], format!("bytes {first}-{last}/{len}").as_str(), "{range}");
+            assert_eq!(headers[header::CONTENT_LENGTH], (last - first + 1).to_string().as_str(), "{range}");
+            assert_eq!(headers[header::CONTENT_TYPE], "audio/mp4");
+            assert_eq!(body, &file[first..=last], "{range}");
+        }
+
+        for range in ["bytes=200000-", "bytes=200000-200005", "bytes=-0"] {
+            let (status, headers, body) = get(Some(range));
+            assert_eq!(status, StatusCode::RANGE_NOT_SATISFIABLE, "{range}");
+            assert_eq!(headers[header::CONTENT_RANGE], format!("bytes */{len}").as_str());
+            assert!(body.is_empty());
+        }
+        // Several ranges and a malformed one are answered with the whole file.
+        for range in ["bytes=0-5,10-15", "bytes=9-2", "lines=1-2"] {
+            let (status, _, body) = get(Some(range));
+            assert_eq!(status, StatusCode::OK, "{range}");
+            assert_eq!(body.len(), len);
+        }
+
+        // If-Range: the range is honored for this file, and the whole file sent for another.
+        let mut head = audio_head(&state, Method::GET, Some("bytes=10-19"));
+        head.if_range = Some(tag.clone());
+        assert_eq!(sent(route(&head, &state, "n")).0, StatusCode::PARTIAL_CONTENT);
+        head.if_range = Some("\"0123456789abcdef0123456789abcdef\"".to_string());
+        let (status, _, body) = sent(route(&head, &state, "n"));
+        assert_eq!((status, body.len()), (StatusCode::OK, len));
+
+        // HEAD says the same as GET. (hyper leaves the body of an answer to HEAD unsent.)
+        let reply = route(&audio_head(&state, Method::HEAD, Some("bytes=0-99")), &state, "n");
+        assert_eq!(reply.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(reply.headers()[header::CONTENT_LENGTH], "100");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_recording_is_only_for_this_page_on_this_computer() {
+        let (state, _, dir) = state_with_recording(5_000);
+        let target = format!("/api/audio?id={MEETING}");
+        // No session.
+        assert_eq!(route(&head(Method::GET, &target), &state, "n").status(), StatusCode::UNAUTHORIZED);
+        let mut wrong = head(Method::GET, &target);
+        wrong.cookie = Some(format!("{}={}", cookie_name(state.port), "00".repeat(32)));
+        assert_eq!(route(&wrong, &state, "n").status(), StatusCode::UNAUTHORIZED);
+        // Another name for this computer (DNS rebinding), with the cookie.
+        let mut rebound = with_cookie(head(Method::GET, &target), &state);
+        rebound.host = Some(format!("zone.example:{PORT}"));
+        assert_eq!(route(&rebound, &state, "n").status(), StatusCode::FORBIDDEN);
+        // Another site's page, with the cookie: an <audio> or a fetch from there.
+        let mut cross = with_cookie(head(Method::GET, &target), &state);
+        cross.origin = Some("https://example.com".to_string());
+        assert_eq!(route(&cross, &state, "n").status(), StatusCode::FORBIDDEN);
+        for site in ["cross-site", "same-site"] {
+            let mut cross = with_cookie(head(Method::GET, &target), &state);
+            cross.fetch_site = Some(site.to_string());
+            assert_eq!(route(&cross, &state, "n").status(), StatusCode::FORBIDDEN, "{site}");
+        }
+        // None of those replies carries the file.
+        assert!(route(&cross, &state, "n").extensions().get::<FilePart>().is_none());
+        // The page itself: same origin.
+        let mut own = with_cookie(head(Method::GET, &target), &state);
+        own.fetch_site = Some("same-origin".to_string());
+        assert_eq!(route(&own, &state, "n").status(), StatusCode::OK);
+        // Only GET and HEAD.
+        assert_eq!(route(&with_cookie(head(Method::POST, &target), &state), &state, "n").status(), StatusCode::METHOD_NOT_ALLOWED);
+        // No id, an unknown id, an id that is not an id, a meeting without a recording.
+        for target in [
+            "/api/audio".to_string(),
+            "/api/audio?id=FA4E0000-0000-4000-8000-0000000000FF".to_string(),
+            "/api/audio?id=..%2F..%2Fzone.db".to_string(),
+            "/api/audio?id=..%2Fweb.token".to_string(),
+            format!("/api/audio?id={MEETING}.m4a"),
+            format!("/api/audio?id={MEETING}%00"),
+            "/api/audio?id=FA4E0000-0000-4000-8000-000000000063".to_string(),
+        ] {
+            assert_eq!(route(&with_cookie(head(Method::GET, &target), &state), &state, "n").status(), StatusCode::NOT_FOUND, "{target}");
+        }
+        // A lowercase id is the same meeting.
+        let lower = format!("/api/audio?id={}", MEETING.to_lowercase());
+        assert_eq!(route(&with_cookie(head(Method::GET, &lower), &state), &state, "n").status(), StatusCode::OK);
+        // A state that keeps no audio serves none.
+        let mut without = state;
+        without.audio = None;
+        assert_eq!(route(&with_cookie(head(Method::GET, &target), &without), &without, "n").status(), StatusCode::NOT_FOUND);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_deleted_or_removed_meeting_is_not_played() {
+        let (state, _, dir) = state_with_recording(5_000);
+        let get = |state: &WebState| route(&audio_head(state, Method::GET, None), state, "n").status();
+        assert_eq!(get(&state), StatusCode::OK);
+        // Removed on the page: kept for thirty days, not played.
+        state.db.lock().unwrap().remove_items(&[MEETING.to_string()], 50.0).unwrap();
+        assert_eq!(get(&state), StatusCode::NOT_FOUND);
+        state.db.lock().unwrap().restore_items(&[MEETING.to_string()]).unwrap();
+        assert_eq!(get(&state), StatusCode::OK);
+        // Deleted on the phone: gone at once, before the file is cleared away.
+        let gone = Item::from_json(&json!({ "id": MEETING, "kind": "meeting", "deleted": true, "updated_at": 1_900_000_000.0 })).unwrap();
+        state.db.lock().unwrap().apply_items(&[gone], &Delivery { carrier: Carrier::Link, device_id: None, received_at: 60.0 }).unwrap();
+        assert!(dir.join("audio").join(format!("{MEETING}.m4a")).exists());
+        assert_eq!(get(&state), StatusCode::NOT_FOUND);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_meeting_says_whether_it_has_a_recording_and_when_each_turn_ends() {
+        let (state, file, dir) = state_with_recording(5_000);
+        let meeting = get_json(&state, &format!("/api/item?id={MEETING}"));
+        assert_eq!(meeting["audio"]["bytes"], 5_000);
+        assert_eq!(meeting["audio"]["duration_s"], 9.0);
+        assert_eq!(meeting["audio"]["version"], crate::audio::sha256_hex(&file)[..16]);
+        assert!(meeting["audio"].get("arriving").is_none());
+        // Never where the file is.
+        assert!(!meeting.to_string().contains(dir.to_string_lossy().as_ref()));
+        assert_eq!(meeting["turns"][0]["start"], 0.0);
+        assert_eq!(meeting["turns"][0]["end"], 6.5);
+        assert_eq!(meeting["turns"][1]["start"], 6.5);
+        // A meeting without one says nothing about audio, and neither does a note.
+        let other = get_json(&state, "/api/item?id=FA4E0000-0000-4000-8000-000000000063");
+        assert!(other.get("audio").is_none());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
 }

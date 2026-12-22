@@ -757,6 +757,216 @@ mod libc_signal {
     pub const TERM: i32 = 15;
 }
 
+// ------------------------------------------------------------------------- meeting audio
+
+/// A request whose answer is bytes, not text: the status, the head, the body.
+fn http_bytes(port: u16, request: &str) -> (u16, String, Vec<u8>) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut response = Vec::new();
+    let _ = stream.read_to_end(&mut response);
+    let split = response.windows(4).position(|w| w == b"\r\n\r\n").map(|at| at + 4).unwrap_or(response.len());
+    let head = String::from_utf8_lossy(&response[..split]).to_string();
+    let status = head.split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+    (status, head, response[split..].to_vec())
+}
+
+fn header_of<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    head.lines().find_map(|line| line.split_once(':').filter(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| value.trim()))
+}
+
+/// Bytes that start as an MPEG-4 file does, with filler after. Not sound: the transfer and
+/// the page's route carry bytes, and the browser test (tests/page) plays a real recording.
+fn pretend_recording(bytes: usize, seed: u32) -> Vec<u8> {
+    let mut out = vec![0, 0, 0, 12];
+    out.extend_from_slice(b"ftypM4A ");
+    let mut state = 0x9e37_79b9u32 ^ seed;
+    while out.len() < bytes {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        out.push((state >> 24) as u8);
+    }
+    out
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A meeting's recording over real iroh against a real daemon: offered only after the words,
+/// cut in the middle and resumed from where it stopped, checked against its hash, served to
+/// this computer's page alone with ranges, and removed when the phone deletes the meeting.
+#[test]
+fn a_meeting_recording_arrives_resumes_plays_and_goes_with_its_meeting() {
+    let sandbox = Sandbox::new();
+    let _daemon = Daemon::start(&sandbox);
+    let port = sandbox.daemon_info().unwrap()["http_port"].as_u64().unwrap() as u16;
+    let identity = sandbox.home.join("phone.json");
+    let identity = identity.to_str().unwrap();
+    let addr = loopback_addr(&sandbox);
+    // The first synthetic meeting. Its words go first, as they always do.
+    let meeting = "FA4E0000-0000-4000-8000-000000000031";
+    let recording = pretend_recording(700_000, 1);
+    let file = sandbox.home.join("meeting.m4a");
+    std::fs::write(&file, &recording).unwrap();
+    let pair = format!("{meeting}={}", file.display());
+    let audio_dir = sandbox.zone_home.join("audio");
+
+    // The connection is lost after the first piece.
+    let cut = phone(&sandbox, &["--url", &pair_url(&sandbox), "--identity", identity, "--addr", &addr, "--count", "100", "--audio", &pair, "--audio-cut-after", "262144"]);
+    assert_eq!(cut["result"], "cut", "{cut}");
+    // The welcome says this computer keeps audio, and how large a piece may be.
+    assert_eq!(cut["computer"]["audio"], json!({ "v": 1, "max_bytes": 268435456u64, "max_chunk": 262144 }));
+    assert_eq!(cut["stored"], 100, "the words arrived before any audio: {cut}");
+    assert_eq!(cut["audio"]["files"][0]["sent"], 262144, "{cut}");
+    assert_eq!(total_items(&sandbox), 100);
+
+    let cookie = page_cookie(&sandbox, port);
+    let get_json = |path: &str| -> Value {
+        let (status, response) = http(port, &format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"));
+        assert_eq!(status, 200, "{path}: {response}");
+        serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+    };
+    let get_audio = |extra: &str| http_bytes(port, &format!("GET /api/audio?id={meeting} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\n{extra}Connection: close\r\n\r\n"));
+    // Part of a recording is never played. The page is told how much is here.
+    assert_eq!(get_audio("").0, 404);
+    let shown = get_json(&format!("/api/item?id={meeting}"));
+    assert_eq!(shown["audio"], json!({ "arriving": { "bytes": 700_000, "received": 262144 } }), "{shown}");
+    let before = get_json("/api/status")["revision"].clone();
+
+    // The phone connects again: the computer says where the file stands, and only the rest is sent.
+    let resumed = phone(&sandbox, &["--identity", identity, "--addr", &addr, "--audio", &pair]);
+    assert_eq!(resumed["result"], "welcome", "{resumed}");
+    assert_eq!(resumed["audio"]["held_before"], json!({}), "{resumed}");
+    assert_eq!(resumed["audio"]["partial_before"][meeting], json!({ "sha256": sha256_hex(&recording), "bytes": 700_000, "offset": 262144 }), "{resumed}");
+    let sent = &resumed["audio"]["files"][0];
+    assert_eq!((sent["from"].as_u64(), sent["sent"].as_u64(), sent["done"].as_bool()), (Some(262144), Some(700_000 - 262144), Some(true)), "{resumed}");
+
+    // On disk: the whole file, with the hash the phone gave, readable by its owner only.
+    let stored = audio_dir.join(format!("{meeting}.m4a"));
+    assert_eq!(sha256_hex(&std::fs::read(&stored).unwrap()), sha256_hex(&recording));
+    assert_eq!(std::fs::read_dir(&audio_dir).unwrap().count(), 1, "no partial file is left");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&stored).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::metadata(&audio_dir).unwrap().permissions().mode() & 0o777, 0o700);
+    }
+    // The page learns of it: the revision moved, and the meeting says it has a recording.
+    assert_ne!(get_json("/api/status")["revision"], before);
+    let shown = get_json(&format!("/api/item?id={meeting}"));
+    assert_eq!(shown["audio"]["bytes"], 700_000, "{shown}");
+    assert_eq!(shown["audio"]["version"], sha256_hex(&recording)[..16]);
+    assert!(shown["audio"].get("arriving").is_none());
+    assert_eq!(shown["turns"][0]["start"], 0.0);
+
+    // Served whole and in ranges, through a real connection.
+    let (status, head, body) = get_audio("");
+    assert_eq!(status, 200, "{head}");
+    assert_eq!(body, recording);
+    assert_eq!(header_of(&head, "content-type"), Some("audio/mp4"));
+    assert_eq!(header_of(&head, "content-length"), Some("700000"));
+    assert_eq!(header_of(&head, "accept-ranges"), Some("bytes"));
+    assert_eq!(header_of(&head, "cache-control"), Some("no-store"));
+    assert_eq!(header_of(&head, "x-content-type-options"), Some("nosniff"));
+    assert!(header_of(&head, "access-control-allow-origin").is_none());
+    for (range, first, last) in [("bytes=1000-1999", 1000usize, 1999usize), ("bytes=650000-", 650_000, 699_999), ("bytes=-100", 699_900, 699_999), ("bytes=0-0", 0, 0), ("bytes=699999-800000", 699_999, 699_999)] {
+        let (status, head, body) = get_audio(&format!("Range: {range}\r\n"));
+        assert_eq!(status, 206, "{range}: {head}");
+        assert_eq!(header_of(&head, "content-range").map(str::to_string), Some(format!("bytes {first}-{last}/700000")), "{range}");
+        assert_eq!(header_of(&head, "content-length").map(str::to_string), Some((last - first + 1).to_string()), "{range}");
+        assert_eq!(body, &recording[first..=last], "{range}");
+    }
+    let (status, head, body) = get_audio("Range: bytes=700000-\r\n");
+    assert_eq!((status, header_of(&head, "content-range"), body.len()), (416, Some("bytes */700000"), 0), "{head}");
+    // HEAD: the same headers and no body.
+    let (status, head, body) = http_bytes(port, &format!("HEAD /api/audio?id={meeting} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nRange: bytes=0-99\r\nConnection: close\r\n\r\n"));
+    assert_eq!((status, header_of(&head, "content-length"), body.len()), (206, Some("100"), 0), "{head}");
+
+    // Only this computer's page: no session, another site, another name for this computer.
+    let (status, _, body) = http_bytes(port, &format!("GET /api/audio?id={meeting} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"));
+    assert_eq!(status, 401);
+    assert!(!body.windows(4).any(|w| w == b"ftyp"));
+    for extra in ["Origin: https://evil.example\r\n", "Sec-Fetch-Site: cross-site\r\n", "Sec-Fetch-Site: same-site\r\n"] {
+        let (status, _, body) = get_audio(extra);
+        assert_eq!(status, 403, "{extra}");
+        assert!(!body.windows(4).any(|w| w == b"ftyp"));
+    }
+    let (status, _, _) = http_bytes(port, &format!("GET /api/audio?id={meeting} HTTP/1.1\r\nHost: zone.example:{port}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"));
+    assert_eq!(status, 403);
+    // An id is never a path.
+    for id in ["..%2Fzone.db", "..%2F..%2Fzone-home%2Fweb.token", "%2Fetc%2Fpasswd"] {
+        let (status, _, _) = http_bytes(port, &format!("GET /api/audio?id={id} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"));
+        assert_eq!(status, 404, "{id}");
+    }
+
+    // Sent again, nothing is: the computer says it holds this exact file.
+    let again = phone(&sandbox, &["--identity", identity, "--addr", &addr, "--audio", &pair]);
+    assert_eq!(again["audio"]["held_before"][meeting], sha256_hex(&recording), "{again}");
+    assert_eq!((again["audio"]["files"][0]["held"].as_bool(), again["audio"]["sent_bytes"].as_u64()), (Some(true), Some(0)), "{again}");
+    // A recording for a meeting this computer does not hold, and one that is not a meeting.
+    let stray = format!("FA4E0000-0000-4000-8000-0000000F0000={}", file.display());
+    let note = format!("FA4E0000-0000-4000-8000-000000000009={}", file.display());
+    let refused = phone(&sandbox, &["--identity", identity, "--addr", &addr, "--audio", &stray, "--audio", &note]);
+    assert_eq!((refused["audio"]["files"][0]["refused"].as_str(), refused["audio"]["files"][1]["refused"].as_str()), (Some("unknown_item"), Some("unknown_item")), "{refused}");
+    assert_eq!(std::fs::read_dir(&audio_dir).unwrap().count(), 1);
+
+    // A phone that sends no audio (every Zone before this) syncs words as it always did, and
+    // what is here stays.
+    let words = phone(&sandbox, &["--identity", identity, "--addr", &addr, "--count", "20", "--start-index", "100"]);
+    assert_eq!((words["result"].as_str(), words["stored"].as_u64()), (Some("welcome"), Some(20)), "{words}");
+    assert!(words.get("audio").is_none());
+    assert_eq!(get_audio("").0, 200);
+
+    // The feed says a recording arrived, in counts, and never where from or what it holds.
+    let sessions: Vec<Value> = feed(&sandbox, &[]).into_iter().filter(|e| e["event"] == "link_session").collect();
+    assert_eq!(sessions[0]["audio"], json!({ "received": 0, "bytes": 262144, "offered": 1 }), "{}", sessions[0]);
+    assert_eq!(sessions[1]["audio"], json!({ "received": 1, "bytes": 700_000 - 262144, "offered": 1 }), "{}", sessions[1]);
+    assert!(sessions.last().unwrap().get("audio").is_none(), "a session of words alone reads as before");
+
+    // The person deletes the meeting on the phone: its recording goes in the same session.
+    let deleted = phone(&sandbox, &["--identity", identity, "--addr", &addr, "--delete", meeting]);
+    assert_eq!(deleted["stored"], 1, "{deleted}");
+    assert!(!stored.exists(), "the recording outlived its meeting");
+    assert_eq!(std::fs::read_dir(&audio_dir).unwrap().count(), 0);
+    assert_eq!(get_audio("").0, 404);
+    // And it is not taken back for a meeting that is gone.
+    let after = phone(&sandbox, &["--identity", identity, "--addr", &addr, "--audio", &pair]);
+    assert_eq!(after["audio"]["files"][0]["refused"], "unknown_item", "{after}");
+    assert_eq!(std::fs::read_dir(&audio_dir).unwrap().count(), 0);
+}
+
+/// The real page in a real browser: `tests/page/audio.mjs` clicks each turn of a two-part tone
+/// meeting and checks where playback starts and what is then heard. Run it with
+/// `cargo test --test integration -- --ignored the_page_plays`.
+#[test]
+#[ignore = "needs Node 22 and Chrome"]
+fn the_page_plays_a_recording_from_the_turn_that_was_clicked() {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("page").join("audio.mjs");
+    let output = Command::new("node").arg(&script).arg(ZONE).output().expect("node is needed for the page test");
+    assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+}
+
+/// A computer that does not say it keeps audio is sent none. This is every zone before this
+/// one, which says nothing about audio in its welcome and ignores messages it does not know.
+#[test]
+fn a_computer_that_does_not_keep_audio_is_sent_none() {
+    let sandbox = Sandbox::new();
+    let _daemon = Daemon::start_with_env(&sandbox, &[("ZONE_KEEP_AUDIO", "0")]);
+    let addr = loopback_addr(&sandbox);
+    let file = sandbox.home.join("meeting.m4a");
+    std::fs::write(&file, pretend_recording(50_000, 2)).unwrap();
+    let pair = format!("FA4E0000-0000-4000-8000-000000000031={}", file.display());
+    let report = phone(&sandbox, &["--url", &pair_url(&sandbox), "--addr", &addr, "--count", "100", "--audio", &pair]);
+    assert_eq!(report["result"], "welcome", "{report}");
+    assert!(report["computer"].get("audio").is_none(), "{report}");
+    assert_eq!(report["audio"]["offered"], false, "{report}");
+    // The words arrived as they always have.
+    assert_eq!((report["stored"].as_u64(), total_items(&sandbox)), (Some(100), 100));
+    assert_eq!(std::fs::read_dir(sandbox.zone_home.join("audio")).map(|d| d.count()).unwrap_or(0), 0);
+}
+
 // ------------------------------------------------------------------------- flash
 
 /// Posts bytes to the daemon's page and returns the status and the JSON it answered with.
