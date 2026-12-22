@@ -24,7 +24,7 @@ In a browser that already has the cookie, `http://127.0.0.1:47813/#/notes` is en
 | `#/notes?show=done` | Done notes. `show=all` for both. |
 | `#/notes?order=oldest` | Oldest first. Without `order`, the order last chosen on this computer. |
 | `#/meetings` | Meetings, as cards. |
-| `#/meeting/<id>` | One meeting: its transcript by speaker. `<id>` is the item's id. |
+| `#/meeting/<id>` | One meeting: its transcript by speaker, and a player when its recording is here. `<id>` is the item's id. |
 | `#/item/<id>` | Any other item in full (a note, a dictation, a clip). |
 | `#/history` | Everything, by day. |
 | `#/stats` | Statistics. |
@@ -32,6 +32,20 @@ In a browser that already has the cookie, `http://127.0.0.1:47813/#/notes` is en
 | `#/pair` | Home, with the pairing sheet open and a fresh code in it. |
 
 An address the page does not know shows Home.
+
+## A meeting's recording
+
+When the phone sent a meeting's recording (PROTOCOL.md, "Meeting recordings"), the meeting's view
+has a player, and the time beside each turn is a button that plays from a quarter of a second
+before that turn. The turn being heard is marked. A meeting that arrived without the time of each
+turn plays without those buttons, and the page says why.
+
+The file comes from `GET /api/audio?id=<meeting id>`, under the same rules as the rest of the
+page: this computer only, the page's key (a 401 without it), and only for a meeting that is in the
+library now. It answers `Range` requests (206 with `Content-Range`, 416 for a range past the end),
+names the file with an `ETag` and honours `If-Range`, and is never cached. `GET /api/item` says
+whether there is one: `audio.version` names the playable file, and `audio.arriving` gives
+`received` and `bytes` while one is on its way.
 
 ## Filters of `#/history`
 

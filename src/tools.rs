@@ -91,7 +91,9 @@ A single moment (\"yesterday 2pm\") reads as that minute, which finds the meetin
 try again.
 
 What is not here:
-- Only text. No audio, no voice prints, and none of the tags the person puts on notes on the phone.
+- Only text. No audio (a meeting's recording can be on this computer for the person to play on \
+zone's page, and no tool reads it), no voice prints, and none of the tags the person puts on notes \
+on the phone.
 - Only what the phone has sent to this computer. A recording made a minute ago, one still being \
 transcribed, or anything made while sending to this computer is switched off on the phone, is not \
 here yet. sync_status says when the phone last delivered.

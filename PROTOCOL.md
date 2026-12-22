@@ -4,12 +4,17 @@ How an iPhone running Zone gets its library (dictations, notes, meeting transcri
 computer running `zone`, the program in this repository. The phone is the source of truth and
 always the sender. The computer keeps a copy in SQLite and serves it to people and agents.
 
-Only text travels. Audio, voice prints and the tags a person puts on notes never leave the phone
-by any carrier here (a backup folder holds more, and zone reads only the text from it).
+Text travels, and audio only when the person asks for it. Voice prints and the tags a person puts
+on notes never leave the phone by any carrier here (a backup folder holds more, and zone reads only
+the text from it). Audio leaves the phone in one case: the recording of a finished meeting,
+compressed, over Link, to a computer where the person turned on Send meeting recordings for that
+computer. That switch is off until they turn it on. See [Meeting recordings](#meeting-recordings).
 
 This document was last checked against both sides on 2026-12-03: Zone for iPhone 1.0.7
 (`ZoneCore/Sources/ZoneCore/Link` in the app's source) and zone on `main` after 0.1.4. Where one
-side does less than the text allows, the text says which.
+side does less than the text allows, the text says which. Meeting recordings were added and
+checked on 2026-12-22 against the first build of each side that has them (the phone's 1.0.10
+and zone after 0.1.4); no earlier build of either side sends or keeps audio.
 
 Three carriers move the same items. All of them end in the same upsert into the same database.
 
@@ -54,6 +59,7 @@ One item is one JSON object. Unknown fields are ignored by receivers and never a
 - `engine`, `status`: passed through from the phone, may be null.
 - `extra`: kind-specific details, all optional, and a receiver ignores keys it does not know.
   - Meeting: `{"segments":[{"speaker":"Name or null","start":12.5,"end":15.0,"text":"..."}],"diarizer":"..."}`. `start` and `end` are seconds of audio from the start of the recording. `diarizer` names what told the speakers apart. When the item would pass 1 MiB with its segments, the phone leaves `segments` out and sends `"segments_omitted": true`; `text` is still whole.
+    - Short times for such a meeting (Zone for iPhone 1.0.10 and later; earlier builds send none): next to `segments_omitted` the phone sends `"segment_times": [[0, 2.5, 0], [2.5, 4, null], ...]` and `"segment_speakers": ["Ada", ...]`. There is one `[start, end, speaker]` for each line of `text`, in order, in seconds rounded to hundredths, and `speaker` is a place in `segment_speakers` or `null` for a line with no speaker. The phone leaves both out when the lines and the segments do not match one for one, or when the item would still pass 1 MiB. The computer puts lines and times back together only when there is exactly one time per line and each line starts with the name its time points at; otherwise the meeting has no times, as before. This is what lets a long meeting's recording still play from a turn.
   - Dictation: `recognized` (what the recognizer heard, when `text` reads differently), `recovered_from` (Unix seconds), `destination`, `interruptions` (a count).
   - Not sent, by any version so far: which speaker is the phone's owner when that speaker has a name, whether a name was typed or guessed, the stretches of a meeting that were not recorded, and a note's tags.
 - `rev`: an opaque version string chosen by the sender (the phone uses a hash of the record's content). The computer stores it and never interprets it.
@@ -134,6 +140,7 @@ Every object has `t`. Phone speaks first.
      - The phone should start a session (an empty one is fine: hello, welcome, bye) when either changes, so the computer learns of it.
 2. Computer, one of:
    - `{"t":"welcome","v":1,"computer":{"id":"<database UUID>","name":"studio","os":"macos","version":"0.1.1"},"items":1629,"resend_all":false}`
+     - A computer that keeps meeting recordings adds `"audio":{"v":1,"max_bytes":268435456,"max_chunk":262144}` to `computer`. Without it the phone sends no audio message of any kind and shows no switch for recordings. zone 0.1.4 and earlier never send it.
    - `{"t":"refused","reason":"not_paired"}` then close. Reasons: `not_paired`, `bad_secret`, `version`, `busy`.
 3. Phone, zero or more: `{"t":"items","seq":1,"items":[ ... ]}`. At most 500 items and 1 MiB of JSON per frame; `seq` starts at 1 and counts up within the session.
 4. Computer, for each: `{"t":"ack","seq":1,"stored":500}` after the batch is committed to disk and synced. `stored` counts the items of the frame it took in. When some could not be stored (no id, kind or time, or a clip over its size limit) the ack also has `"rejected":<how many>`; they count as handled and the phone does not send them again. The phone requires `seq` to be the one it sent and reads nothing else from the ack.
@@ -141,9 +148,12 @@ Every object has `t`. Phone speaks first.
    - The phone sends it when the session is a manual Sync now, the first session after pairing, or one the computer answered with `resend_all`, and only for a computer whose "Keep what I delete here" switch is off. Both kinds are always present, an empty list included.
    - The computer marks deleted every live note and meeting that this phone delivered (rows whose phone is not known count too while one phone is paired) and that is not in the list. A note's recording goes with it. It never touches dictations or clips, which the phone keeps only for a while, and ignores any other kind in `kinds`. Nothing is answered.
    - zone 0.1.4 and earlier ignore the frame, as they do any `t` they do not know.
-6. Phone: `{"t":"bye"}`. The computer finishes its stream and the session ends.
+6. Phone, optional: meeting recordings, as [Meeting recordings](#meeting-recordings) describes. After every `ack` and after `reconcile`, so words are never kept waiting behind audio.
+7. Phone: `{"t":"bye"}`. The computer finishes its stream and the session ends.
 
-A phone may send `{"t":"ping"}` at any time after welcome, and the computer answers `{"t":"pong"}`. When `n` is a string or a number it is echoed, so the phone can match the answer to the ping it sent. A session with no frame for 60 seconds still ends. A phone that keeps one session open sends a ping inside that minute so quiet does not look like the other side has gone. **Zone for iPhone 1.0.7 never sends a ping**: each of its sessions runs from `hello` to `bye` and closes, and its decoder does not know `pong`, so a phone build that starts to ping has to learn `pong` in the same change.
+A phone may send `{"t":"ping"}` at any time after welcome, and the computer answers `{"t":"pong"}`. When `n` is a string or a number it is echoed, so the phone can match the answer to the ping it sent. A session with no frame for 60 seconds still ends. A phone that keeps one session open sends a ping inside that minute so quiet does not look like the other side has gone. **Zone for iPhone 1.0.7 never sends a ping**: each of its sessions runs from `hello` to `bye` and closes, and its decoder does not know `pong`. Zone for iPhone 1.0.10 knows `pong` and pings in one case: every 20 seconds while it compresses a recording inside a session, which for a long meeting takes longer than the minute.
+
+The computer ignores a frame whose `t` it does not know. **The phone does not**: Zone for iPhone, 1.0.10 included, ends the session on a `t` its decoder does not know. So the computer never sends a new kind of frame unless the phone asked for it in that session, and anything new the computer can do is said in `welcome`, where unknown fields are ignored.
 
 A phone has one session. Dialing again (waking, changing networks, Sync now) replaces the session already open from that phone: the earlier one ends, the new one is welcomed, and anything the earlier one had not acknowledged stays pending on the phone. Sending it again is harmless. A different phone is not affected. Three phones can stay connected at once, including while each of them is handing a new dial over the session it replaces. `busy` is only when other phones already hold every session.
 
@@ -154,6 +164,55 @@ Rules:
 - The phone treats an item as delivered only after the `ack` for its frame.
 - Sending the same item twice is harmless.
 
+### Meeting recordings
+
+A phone sends the recording of a finished meeting only when all of this holds: the computer's `welcome` in this session had `computer.audio`, the person turned on Send meeting recordings for this computer, and this computer has acknowledged the meeting's words. With the switch off the phone sends none of the messages below, not even the question of what is held.
+
+The recording is one file for the whole meeting: AAC in an MPEG-4 container (`audio/mp4`, an `.m4a`), mono, about 24 kbit/s (roughly 11 MB an hour), made on the phone after the meeting is finished. A meeting recorded in several parts is one continuous file with the parts joined end to end, which is the same clock the transcript's `start` and `end` use, so a time in the transcript is a position in the file. Stretches that were not recorded are not in the file and not in the times.
+
+It travels inside the same JSON frames as everything else, as base64, over the same encrypted connection. Nothing about the encryption changes and no new kind of connection is made.
+
+One recording at a time, one piece at a time, each piece answered before the next is sent:
+
+1. Phone: `{"t":"audio_list"}`.
+   Computer: `{"t":"audio_held","held":{"<meeting id>":"<sha256>"},"partial":{"<meeting id>":{"sha256":"...","bytes":123456,"offset":65536}}}`. `held` is every playable recording this computer has from this phone, by meeting id, with the hash of the file. `partial` is what has partly arrived. The phone needs only `held`: a recording whose hash there equals its own is done, and a meeting that is in `held` and that the phone no longer has to send is simply left (it goes when the meeting is deleted).
+2. Phone, for each recording still owed: `{"t":"audio_offer","id":"<meeting id>","bytes":2880123,"sha256":"<64 lowercase hex>","mime":"audio/mp4","duration_s":960.0}`.
+   Computer, one of:
+   - `{"t":"audio_ready","id":"...","offset":0}`: send from this byte. More than 0 when part of this exact file (same hash and size) is already here.
+   - `{"t":"audio_ready","id":"...","done":true}`: this exact file is already here and playable.
+   - `{"t":"audio_ready","id":"...","refused":"<why>"}`: `bad_offer` (no usable id, size, hash or mime), `too_large` (over `max_bytes`), `unknown_item` (this computer holds no such meeting from this phone), `removed` (the person removed that meeting on this computer).
+3. Phone, until the file is whole: `{"t":"audio_chunk","id":"...","offset":65536,"data":"<base64>"}`, each at most `max_chunk` bytes before base64.
+   Computer, one of:
+   - `{"t":"audio_ack","id":"...","offset":131072}`: written to disk, and the next piece starts here.
+   - `{"t":"audio_ack","id":"...","done":true}`: that was the last piece, the whole file hashed to what was offered, and it is now playable.
+   - `{"t":"audio_ack","id":"...","error":"<why>","offset":N}`: not kept. The reasons: `offset` for a piece that did not start where the file ends; `no_offer` for a piece with no accepted offer before it in this session; `bad_chunk` for a piece that is empty, too large or not base64; `too_large` for one that runs past the size offered; `hash` when the whole file did not hash to what was offered, and `not_audio` when it did and is not an MPEG-4 file. The number `offset`, when present, is where the file now ends on the computer: after `hash` and `not_audio` the file has been thrown away and it is 0. The phone does not go on with that recording in this session and offers it again in a later one. After two such answers for the same file it leaves that recording alone until the person taps Sync now.
+
+A connection that drops loses at most the piece in flight. The next session asks again with `audio_list` and `audio_offer`, and the computer answers with the offset it has, so nothing that arrived is sent twice. The phone counts a recording as delivered only after `done`.
+
+What the computer does with what a phone sends, none of which it trusts:
+
+- A meeting id is accepted only as a UUID in the library's own form (36 characters, uppercase hex and hyphens), and nothing else is ever used in a file name.
+- Only the phone a meeting's words came from may send its recording, and only while that meeting is in the library.
+- A recording is at most 268,435,456 bytes (256 MiB), a piece at most 1 MiB whatever `max_chunk` said, an offset must be exactly the length already here.
+- Pieces go to `<meeting id>.part`. When the last one arrives the whole file is read back and hashed with SHA-256, and its first box must be `ftyp`. Only then is it renamed to `<meeting id>.m4a` and offered to the page. A file that fails either check is deleted.
+- Files live in `audio/` inside zone's data folder. The folder is readable by its owner only (0700 on macOS and Linux) and so is each file (0600). A link in the place of a file is not followed.
+- A recording that stopped arriving is deleted after 7 days. A file in the folder that zone has no record of is deleted at the next sweep, which runs when zone starts, when a phone delivers a deletion, and when removed items are erased.
+- A recording whose file was taken out of the folder by hand is no longer reported in `held`, and the phone sends it again at the next Sync now.
+
+Text is not starved. Recordings go after the session's items, and the phone stops sending pieces (between two pieces, never in the middle of one) when it has words waiting for this computer, when a meeting starts recording on the phone, or when the switch is turned off. It goes on from the same byte in a later session. Coming to the foreground does not interrupt it.
+
+Deleting. A recording is deleted with its meeting, by the rule for the meeting's words and nothing more:
+
+- When the person deletes the meeting on the phone, the phone sends that deletion (or leaves the meeting out of `reconcile`) and the computer deletes the recording in the same session. A computer whose "Keep what I delete here" switch is on gets neither and keeps both the words and the recording.
+- Nothing removes a playable recording because of its age, on either side.
+- When the person removes a meeting on the computer's page, the recording stops being playable at once and its file stays, unplayed, for as long as the words can be put back (30 days). Putting the meeting back makes it playable again. When the words are erased the file is deleted.
+- Turning Send meeting recordings off stops the sending at the next piece. Recordings already on the computer stay, exactly as words stay when Send to this computer is turned off. They go when their meeting is deleted.
+- Unpairing a phone on the computer leaves its items and their recordings, as it leaves the words.
+
+A computer can decline to keep audio: with `ZONE_KEEP_AUDIO=0` in zone's environment the welcome has no `computer.audio`, so no phone offers any. Recordings already there stay and still play.
+
+Not done: there is no limit on the total size of the recordings folder beyond the limit on each file, and a phone that owes a recording and nothing else does not retry in the background on its own (it goes with the next sync of anything, coming to the foreground, or Sync now).
+
 ### When the phone syncs
 
 On pairing (everything), a few seconds after any dictation, note or meeting is saved or changed (debounced), whenever Zone comes to the foreground, at once for a clip, and on a manual "Sync now". If the computer is unreachable the items simply stay pending for the next attempt.
@@ -162,10 +221,11 @@ A computer that does not answer is tried less often as time passes, so a laptop 
 
 ### The phone's switches for one computer
 
-Each paired computer has two switches on the phone. Neither is told to the computer: it sees only what they do to what arrives.
+Each paired computer has two switches on the phone, and a third when the computer keeps meeting recordings. None is told to the computer: it sees only what they do to what arrives.
 
 - **Send to this computer.** Off: the phone opens no session with this computer at all, clips included. It goes on recording what changed and what was deleted, and sends that when the switch is turned on again. A Flash still works while it is off, because the person starts it.
 - **Keep what I delete here.** On: the phone never sends this computer a deletion and never sends it `reconcile`, so the computer keeps its copy of what the person deletes on the phone. Which deletions a computer is spared is fixed when the item is deleted (the computers whose switch was on then, and any whose switch is turned on while the deletion is still waiting); turning the switch off later does not send them after all.
+- **Send meeting recordings.** Shown only for a computer whose last `welcome` had `computer.audio`. Off unless the person turns it on, and turning it on asks first, with how many recordings will go and how large they are. On: the phone also sends this computer the recording of every finished meeting whose words it has, newest first, earlier meetings included. Off: no audio message is sent. See [Meeting recordings](#meeting-recordings) for what stays on the computer afterwards.
 
 ## Carrier 2: Flash
 
@@ -314,7 +374,7 @@ Zone can already keep a backup in any Files location (iCloud Drive, OneDrive, Dr
 
 All dates in `library.json` are seconds since 2001-01-01 00:00:00 UTC (add 978307200 for Unix seconds). `zone import <path>` reads it once; `zone backup-folder <path>` makes the running daemon re-import whenever `library.json` changes. Imported items use the same ids as the phone, so the backup and the Link merge into one set of rows.
 
-A backup holds more than Link sends, and zone reads the text only: a note's `tags` and the backup's list of tags (`noteTags`) are not imported, and neither are voice prints or audio.
+A backup holds more than Link sends, and zone reads the text only: a note's `tags` and the backup's list of tags (`noteTags`) are not imported, and neither are voice prints or audio. A meeting's recording reaches this computer only over Link.
 
 Known differences between a meeting read from a backup and the same meeting sent by the phone (the backup reader is simpler than the phone's own rendering, and the two should be made to agree):
 

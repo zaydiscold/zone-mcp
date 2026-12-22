@@ -125,7 +125,7 @@ fn skill_meetings_markdown() -> String {
          ## What a Meeting Item Holds\n\n\
          - A title, when it started, how long it ran, and a transcript split by speaker with the position of each turn in the recording.\n\
          - `Me` is the phone's owner. A name is one the owner typed, or one Zone guessed from a voice heard in an earlier meeting. `Speaker 2` is a voice nobody named. A turn can have no speaker.\n\
-         - No audio. Nothing marks a stretch that was not recorded (a phone call or an alarm can interrupt a recording), so a jump in the times can be a gap.\n\
+         - No audio for you. When the person chose to send a meeting's recording here it plays on zone's page, and no tool reads it. Nothing marks a stretch that was not recorded (a phone call or an alarm can interrupt a recording), so a jump in the times can be a gap.\n\
          - A meeting reaches this computer only when its transcript is finished on the phone. One still being transcribed is not here yet.\n\n\
          ## Recipes\n\n\
          - **The last meeting:** `list_items` with `kinds: [\"meeting\"]`, `limit: 1`, then `get_meeting` with its `id`. Follow `next_cursor` until `more` is false.\n\
@@ -155,7 +155,8 @@ fn skill_sync_markdown() -> String {
      - **Backup folder:** a Zone backup in iCloud Drive, OneDrive or Dropbox that zone re-reads when it changes. It can be older than the phone.\n\
      - The phone is the source of truth. An edit on the phone replaces the copy here, and a delete on the phone removes the words here.\n\n\
      ## What Never Arrives\n\n\
-     - Audio, voice prints, and the tags the person puts on notes.\n\
+     - Voice prints, and the tags the person puts on notes.\n\
+     - Audio you can read. A meeting's recording reaches this computer only when the person turned that on for it on the phone, and it is for them to listen to on zone's page.\n\
      - A dictation still being recorded, and a meeting whose transcript is not finished.\n\
      - Anything made while \"Send to this computer\" is off for this computer on the phone. It arrives when the person turns it back on.\n\
      - Items the phone no longer keeps because they aged out of its history are not removed here: this computer is the long-term copy.\n\n\

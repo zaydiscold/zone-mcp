@@ -236,9 +236,14 @@ zone resync             # ask the phone to send everything again at its next syn
 
 **What reaches this computer** is text: dictations as they were written into the field, voice
 notes, finished meeting transcripts with the speakers' names and the time of each line, and clips.
-**What never does:** audio, voice prints, the tags you put on notes, a dictation still being
-recorded, and a meeting whose transcript is not finished. Things the phone stops keeping because
-they got old are not deleted here.
+**Audio stays on the phone unless you ask for it.** A computer that can keep recordings gets a
+third switch on the phone, Send meeting recordings, which is off until you turn it on. With it on,
+the phone also sends this computer a compressed copy of the audio of each finished meeting (about
+11 MB an hour), earlier meetings included, over the same encrypted connection. The meeting's page
+then has a player, and the time beside each turn plays the recording from just before that turn.
+**What never does:** voice prints, the tags you put on notes, the audio of dictations and voice
+notes, a dictation still being recorded, and a meeting whose transcript is not finished. Things the
+phone stops keeping because they got old are not deleted here.
 
 In Zone on the iPhone, Settings > Computers lists each paired computer, and each has its own
 controls:
@@ -773,7 +778,9 @@ says why when it is empty (a filter the agent set, or nothing recorded in that w
 tool does not take is refused with what it does take, never ignored. Each tool's own description,
 which is what an agent reads, says when to use it and when not to, gives an example call, and
 names its limits. When it connects, the server also tells the agent which tool fits which request
-and what is never in the library (audio, voice prints, note tags, anything the phone has not sent).
+and what is never in the library for an agent (audio, voice prints, note tags, anything the phone
+has not sent). A meeting's recording, when you chose to send it, plays on the page only: no tool
+reads or returns audio.
 
 | Tool | What it does |
 | --- | --- |
@@ -838,8 +845,13 @@ The four kinds of item:
   POST that needs that key and is refused when it comes from any other site. While the page is
   open, zone itself asks GitHub whether a newer zone is out, at most twice a day, as `zone update
   --check` does, and the page says so once per version (`ZONE_NO_UPDATE_CHECK=1` turns that off).
-- **Only text is sent.** No audio, no voice prints and no note tags ever leave the phone for this
-  computer. See [On the phone](#on-the-phone-what-is-sent-and-the-switches-for-each-computer).
+- **Text is sent, and audio only when you turn it on.** No voice prints and no note tags ever leave
+  the phone for this computer. A meeting's audio leaves it only for a computer where you turned on
+  Send meeting recordings, which is off by default. A recording is kept in `audio/` inside the data
+  folder, readable by your user only, served by the page under the same key as everything else and
+  never to an agent, and deleted when you delete its meeting on the phone. Turning the switch off
+  stops the sending and leaves the recordings already here. See
+  [On the phone](#on-the-phone-what-is-sent-and-the-switches-for-each-computer).
 - **Agents read what you let them, and what they read leaves your computer.** An MCP client that
   has zone registered can read the whole library unless you narrow it: `zone mcp install <client>
   --notes-only`, `--kinds note,meeting` or `--no-keyboard` (see [Choosing what an agent can
@@ -871,14 +883,16 @@ you visit it in the same browser.
 
 Set `ZONE_HOME` to use another folder. Inside it: `zone.db` (the library), `endpoint.key` (this
 computer's iroh identity), `web.token` (the web page's key), `zone.log`, `mcp-clients.json` (which
-AI clients zone registered with, and which you took it out of), and `daemon.json` while zone is
+AI clients zone registered with, and which you took it out of), `audio/` (meeting recordings a
+phone sent, one `.m4a` per meeting, when you turned that on), and `daemon.json` while zone is
 running.
 
 Other settings, all optional: `ZONE_PORT` (web page port, default 47813), `ZONE_NAME` (the name
 shown to the phone), `ZONE_RELAY_URL` (use your own iroh relay instead of the public ones; it is
 then included in the pairing link), `ZONE_CLIPBOARD_COMMAND` (a command that gets a clip's text on
 its standard input, used instead of the system's clipboard tool), `ZONE_NO_UPDATE_CHECK=1` (never
-ask GitHub whether a newer zone is out).
+ask GitHub whether a newer zone is out), `ZONE_KEEP_AUDIO=0` (this computer keeps no meeting
+recordings: the phone is not told it can, so it shows no switch for them and sends none).
 
 ## Troubleshooting
 
@@ -973,7 +987,8 @@ program (`~/.local/bin/zone`, or the `Zone\bin` folder under `%LOCALAPPDATA%` on
 
 ```sh
 cargo test                        # unit tests and end-to-end tests, all offline
-cargo test -- --ignored           # also the tests that use iroh's public relays (needs internet)
+cargo test -- --ignored           # also the tests that use iroh's public relays (needs internet), and the browser test below
+node tests/page/audio.mjs         # plays a recording on the real page in headless Chrome (needs Node 22 and Chrome)
 ZONE_HOME=$(mktemp -d) scripts/mcp_roundtrip.py --zone target/release/zone
 ```
 
@@ -981,6 +996,10 @@ Every test runs in a temporary `ZONE_HOME` and a temporary home folder. A hidden
 `zone dev fake-phone`, plays the phone's side of Link over real iroh: it pairs with a link or
 reconnects with a saved identity, sends synthetic items or a JSONL file in frames, and prints the
 acks. `--relay-only` removes its IP transports so every packet goes through the relay.
+`--audio <meeting id>=<file.m4a>` sends a meeting's recording after its items, `--audio-chunk`
+sets the piece size and `--audio-cut-after <bytes>` drops the connection part way, to test that
+the next run goes on from where the file stood. The recording in `tests/page` is tones, made by
+the phone's encoder from a test meeting, and holds nobody's voice.
 
 To look at the page, or try the MCP server, without your own library, fill a throwaway one. Every
 command below runs with `ZONE_HOME` set to an empty folder and the page on another port, so
