@@ -27,6 +27,27 @@ pub struct Flash {
     pub sealed_at: Option<f64>,
     /// The items checked against the phone's own summary of them, when it sent one.
     pub check: super::check::Check,
+    /// The piece of a meeting's recording this flash carries, when it carries one.
+    pub audio: Option<FlashAudio>,
+}
+
+/// A piece of a meeting's recording in a flash (PROTOCOL.md, "A recording by Flash").
+pub enum FlashAudio {
+    /// What the whole file is, as an offer over Link says it, and the bytes from `offset` on.
+    Piece { offer: crate::audio::Offer, offset: u64, data: Vec<u8> },
+    /// There was an `audio` and it could not be read.
+    Unreadable,
+}
+
+fn read_audio(value: &Value) -> Option<FlashAudio> {
+    let audio = value.get("audio").filter(|audio| !audio.is_null())?;
+    let piece = || {
+        let offer = crate::audio::offer_from_json(audio)?;
+        let offset = audio.get("offset")?.as_u64()?;
+        let data = crate::audio::decode_base64(audio.get("data")?.as_str()?)?;
+        Some(FlashAudio::Piece { offer, offset, data })
+    };
+    Some(piece().unwrap_or(FlashAudio::Unreadable))
 }
 
 fn cipher(key: &[u8; 32]) -> ChaCha20Poly1305 {
@@ -102,7 +123,8 @@ pub fn parse(json: &[u8]) -> Result<Flash> {
     }
     let sealed_at = value.get("sealed_at").and_then(Value::as_f64).filter(|t| t.is_finite());
     let check = super::check::examine(&value, entries);
-    Ok(Flash { phone, items, rejected, sealed_at, check })
+    let audio = read_audio(&value);
+    Ok(Flash { phone, items, rejected, sealed_at, check, audio })
 }
 
 /// The flash key as bytes, from the 64 hex characters it is stored as.

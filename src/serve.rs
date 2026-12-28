@@ -155,7 +155,7 @@ pub async fn run(options: Options) -> Result<std::process::ExitCode> {
         endpoint_id: endpoint_id.clone(),
         computer_name: computer_name.clone(),
         info: info.clone(),
-        flash: crate::flash::worker::FlashWorker::start(db.clone()),
+        flash: crate::flash::worker::FlashWorker::start_keeping(db.clone(), keeps_audio().then(|| audio.clone())),
         audio: Some(audio.clone()),
     });
     let web_task = tokio::spawn(web::serve(listener, web_state));

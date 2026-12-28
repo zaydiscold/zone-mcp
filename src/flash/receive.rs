@@ -28,6 +28,7 @@ use super::assemble::{Assembler, Tally, Took, Trouble};
 use super::check::Check;
 use super::fountain::{self, Decoder, Shape};
 use super::seal;
+use crate::audio::AudioStore;
 use crate::db::{Db, Delivery, FlashKeyOwner, StoredFlash};
 use crate::item::Carrier;
 
@@ -89,6 +90,58 @@ pub struct Stored {
     pub check: Check,
     /// When it was stored, as the library recorded it.
     pub stored_at: f64,
+    /// What became of the piece of a recording the flash carried, when it carried one.
+    pub audio: Option<AudioKept>,
+}
+
+/// What became of the piece of a meeting's recording a flash carried. A flash goes one way,
+/// so the page is where the person learns this, before they answer the phone's question.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AudioKept {
+    /// The meeting's id, when the piece said one that can be read.
+    pub id: Option<String>,
+    pub title: Option<String>,
+    /// `whole` (playable now), `part` (more flashes to come) or `refused`.
+    pub state: &'static str,
+    /// Why it was refused, in the words the audio messages use, else none.
+    pub why: Option<&'static str>,
+    /// Bytes of the recording here now, and the size of the whole file.
+    pub received: u64,
+    pub bytes: u64,
+}
+
+impl AudioKept {
+    pub fn to_json(&self) -> Value {
+        json!({ "id": self.id, "title": self.title, "state": self.state, "why": self.why, "received": self.received, "bytes": self.bytes })
+    }
+
+    fn refused(id: Option<String>, why: &'static str) -> AudioKept {
+        AudioKept { id, title: None, state: "refused", why: Some(why), received: 0, bytes: 0 }
+    }
+}
+
+/// Hands the flash's piece of a recording to the recordings folder. Called after the flash's
+/// items are stored, so the meeting it belongs to is in the library. `store` is `None` when
+/// this computer keeps no recordings.
+fn keep_audio(store: Option<&AudioStore>, db: &std::sync::Mutex<Db>, piece: &seal::FlashAudio, phone_id: Option<&str>, now: f64) -> AudioKept {
+    let seal::FlashAudio::Piece { offer, offset, data } = piece else { return AudioKept::refused(None, "bad_piece") };
+    let id = Some(offer.id.clone());
+    let Some(store) = store else { return AudioKept::refused(id, "not_kept_here") };
+    let sender = crate::audio::Sender { device_id: phone_id, carrier: Carrier::Flash.as_str() };
+    let kept = match store.take_piece(db, offer, sender, *offset, data, now) {
+        Ok(kept) => kept,
+        Err(error) => {
+            crate::warn!("flash: the recording in a flash could not be kept: {error:#}");
+            return AudioKept::refused(id, "storage");
+        }
+    };
+    let title = db.lock().ok().and_then(|db| db.get(&offer.id).ok().flatten()).and_then(|row| row.title);
+    let (state, why, received) = match kept {
+        crate::audio::Kept::Whole => ("whole", None, offer.bytes),
+        crate::audio::Kept::Part(received) => ("part", None, received),
+        crate::audio::Kept::Refused(why) => ("refused", Some(why.as_str()), 0),
+    };
+    AudioKept { id, title, state, why, received, bytes: offer.bytes }
 }
 
 impl Stored {
@@ -110,6 +163,7 @@ impl Stored {
             "declared": self.check.declared.as_ref().and_then(|d| d.items),
             "duplicates": self.check.duplicates,
             "check_problem": if self.check.problems.is_empty() { Value::Null } else { json!(self.check.problems.join(" ")) },
+            "audio": self.audio.as_ref().map(|a| json!({ "state": a.state, "why": a.why, "received": a.received, "bytes": a.bytes })),
         })
     }
 }
@@ -133,18 +187,24 @@ pub fn record_events(db: &Db, outcome: &Outcome, bytes: usize, color: bool) {
 impl Outcome {
     pub fn to_json(&self) -> Value {
         match self {
-            Outcome::Stored(s) => json!({
-                "ok": true,
-                "phone": s.phone_name,
-                "items": s.items,
-                "new": s.inserted,
-                "changed": s.replaced,
-                "unchanged": s.unchanged,
-                "deletions": s.deletions,
-                "rejected": s.rejected,
-                "paired": s.paired,
-                "check": s.check.to_json(),
-            }),
+            Outcome::Stored(s) => {
+                let mut result = json!({
+                    "ok": true,
+                    "phone": s.phone_name,
+                    "items": s.items,
+                    "new": s.inserted,
+                    "changed": s.replaced,
+                    "unchanged": s.unchanged,
+                    "deletions": s.deletions,
+                    "rejected": s.rejected,
+                    "paired": s.paired,
+                    "check": s.check.to_json(),
+                });
+                if let Some(audio) = &s.audio {
+                    result["audio"] = audio.to_json();
+                }
+                result
+            }
             Outcome::AlreadyStored(earlier) => json!({
                 "ok": true,
                 "already_stored": true,
@@ -653,6 +713,9 @@ enum Problem {
 ///
 /// The keys tried are each paired phone's, then each pairing offer's that is still valid. An
 /// offer's key pairs the phone and uses the offer up.
+///
+/// This way in keeps no recording: a flash that carries a piece of one has its items stored
+/// and says the piece was not kept. `import_shared` is the way that keeps it.
 pub fn import(db: &mut Db, shape: &Shape, sealed: &[u8], now: f64) -> Outcome {
     let result = match db.atomically(|db| import_inner(db, shape, sealed, now)) {
         Ok(result) => result,
@@ -665,7 +728,11 @@ pub fn import(db: &mut Db, shape: &Shape, sealed: &[u8], now: f64) -> Outcome {
 /// AES-GCM decryption, decompression, JSON parsing or check-digest verification. Link acks and
 /// web requests stay unblocked during the CPU work; the lock is only held briefly to read candidate
 /// keys and then to commit the already-parsed items.
-pub fn import_shared(db: &std::sync::Mutex<Db>, shape: &Shape, sealed: &[u8], now: f64, color: bool) -> Outcome {
+///
+/// A piece of a recording the flash carries goes to `audio` once the items are stored, outside
+/// their transaction: the meeting has to be in the library first, and a file is not something
+/// a transaction can take back. `audio` is `None` on a computer that keeps no recordings.
+pub fn import_shared(db: &std::sync::Mutex<Db>, shape: &Shape, sealed: &[u8], now: f64, color: bool, audio: Option<&AudioStore>) -> Outcome {
     let keys = match db.lock() {
         Ok(guard) => match guard.stored_flash(shape.session, shape.total_len, shape.k, shape.chunk) {
             Ok(Some(earlier)) => {
@@ -693,18 +760,33 @@ pub fn import_shared(db: &std::sync::Mutex<Db>, shape: &Shape, sealed: &[u8], no
         }
     };
 
-    match db.lock() {
+    let unavailable = || Outcome::NotStored("The library is unavailable just now. Trying again.".to_string());
+    let mut outcome = match db.lock() {
         Ok(mut guard) => {
             let result = match guard.atomically(|db| store_opened(db, shape, &owner, &flash, now)) {
                 Ok(result) => result,
                 Err(error) => Err(Problem::Storage(error)),
             };
-            let outcome = outcome_from_result(result);
-            record_events(&guard, &outcome, sealed.len(), color);
-            outcome
+            outcome_from_result(result)
         }
-        Err(_) => Outcome::NotStored("The library is unavailable just now. Trying again.".to_string()),
+        Err(_) => return unavailable(),
+    };
+    if let Outcome::Stored(stored) = &mut outcome {
+        if let Some(piece) = flash.audio.as_ref() {
+            stored.audio = Some(keep_audio(audio, db, piece, flash.phone.id.as_deref(), now));
+        }
+        if stored.removed > 0
+            && let Some(store) = audio
+            && let Err(error) = store.sweep(db, now)
+        {
+            // A meeting deleted on the phone takes its recording with it, now.
+            crate::warn!("flash: could not clear the recordings of deleted meetings: {error:#}");
+        }
     }
+    if let Ok(guard) = db.lock() {
+        record_events(&guard, &outcome, sealed.len(), color);
+    }
+    outcome
 }
 
 fn outcome_from_result(result: Result<Stored, Problem>) -> Outcome {
@@ -793,6 +875,11 @@ fn store_opened(db: &mut Db, shape: &Shape, owner: &FlashKeyOwner, flash: &seal:
     db.record_delivery(&device, changed, Some("flash"), now).map_err(Problem::Storage)?;
     db.record_flash(&stored_flash(shape, &stored)).map_err(Problem::Storage)?;
     stored.check.read_back(&flash.items, |id| db.get(id).ok().flatten(), |id| db.is_removed(id));
+    // Said here for the ways in that keep no recording. `import_shared` says what became of it.
+    stored.audio = flash.audio.as_ref().map(|piece| match piece {
+        seal::FlashAudio::Piece { offer, .. } => AudioKept::refused(Some(offer.id.clone()), "not_kept_here"),
+        seal::FlashAudio::Unreadable => AudioKept::refused(None, "bad_piece"),
+    });
     Ok(stored)
 }
 

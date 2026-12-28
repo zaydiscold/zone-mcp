@@ -50,6 +50,8 @@ struct Inner {
     /// Asks the thread to stop putting a flash together: the page started over, or zone is
     /// closing.
     cancel: AtomicBool,
+    /// Where a recording that a flash carries is kept. None when this computer keeps none.
+    audio: Option<Arc<crate::audio::AudioStore>>,
     /// For tests: while closed, the thread waits just before putting a flash together.
     #[cfg(test)]
     gate: (Mutex<bool>, Condvar),
@@ -96,8 +98,17 @@ impl FlashWorker {
         FlashWorker::start_waiting(db, WAIT)
     }
 
+    /// [`FlashWorker::start`] on a computer that keeps the recording a flash carries.
+    pub fn start_keeping(db: Arc<Mutex<Db>>, audio: Option<Arc<crate::audio::AudioStore>>) -> FlashWorker {
+        FlashWorker::start_with(db, WAIT, audio)
+    }
+
     /// [`FlashWorker::start`] with another longest wait (tests wait longer, to be exact).
     pub fn start_waiting(db: Arc<Mutex<Db>>, wait: Duration) -> FlashWorker {
+        FlashWorker::start_with(db, wait, None)
+    }
+
+    fn start_with(db: Arc<Mutex<Db>>, wait: Duration, audio: Option<Arc<crate::audio::AudioStore>>) -> FlashWorker {
         let stored = match db.lock() {
             Ok(db) => db.stored_flashes().unwrap_or_else(|error| {
                 warn!("flash: could not read which flashes were stored before: {error:#}");
@@ -110,6 +121,7 @@ impl FlashWorker {
             shared: Mutex::new(Shared { status: with_work(receiver.status(), None), ..Shared::default() }),
             signal: Condvar::new(),
             cancel: AtomicBool::new(false),
+            audio,
             #[cfg(test)]
             gate: (Mutex::new(false), Condvar::new()),
             #[cfg(test)]
@@ -338,7 +350,7 @@ fn take(inner: &Inner, db: &Mutex<Db>, receiver: &mut Receiver, raw: &[u8]) -> (
         Step::Complete { shape, payload } => (shape, payload),
     };
     publish(inner, receiver, Some("storing"), None);
-    let outcome = receive::import_shared(db, &shape, &payload, paths::now_unix(), color);
+    let outcome = receive::import_shared(db, &shape, &payload, paths::now_unix(), color, inner.audio.as_deref());
     match &outcome {
         Outcome::Stored(stored) => info!(
             "flash: {} sent {} items, {} new or changed{}{}",

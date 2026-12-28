@@ -119,6 +119,17 @@ pub enum Stored {
     Refused { why: Refusal, offset: u64 },
 }
 
+/// What became of a piece that arrived all at once, outside a session (a flash).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kept {
+    /// The recording is whole, verified and playable.
+    Whole,
+    /// Not whole yet. This many bytes of it are here.
+    Part(u64),
+    /// Nothing of this piece was kept.
+    Refused(Refusal),
+}
+
 /// What a sweep cleared away.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Swept {
@@ -246,6 +257,39 @@ impl AudioStore {
             }
         }
         self.begin(db, offer, sender, now)
+    }
+
+    /// A piece of a recording that arrives with its own offer and nobody to answer: a flash
+    /// goes one way, so the phone cannot be told where the file stands. The piece is kept when
+    /// it starts where the file ends, or overlaps that place (the part already here is skipped,
+    /// and the whole file's hash still decides at the end). A piece that starts further on is
+    /// refused as `offset`: an earlier piece never arrived.
+    pub fn take_piece(&self, db: &Mutex<Db>, offer: &Offer, sender: Sender<'_>, offset: u64, data: &[u8], now: f64) -> Result<Kept> {
+        let have = match self.offer(db, offer, sender, now)? {
+            Ready::Done => return Ok(Kept::Whole),
+            Ready::Refused(why) => return Ok(Kept::Refused(why)),
+            Ready::From(have) => have,
+        };
+        let Some(end) = offset.checked_add(data.len() as u64) else { return Ok(Kept::Refused(Refusal::BadChunk)) };
+        if data.is_empty() || end > offer.bytes {
+            return Ok(Kept::Refused(if data.is_empty() { Refusal::BadChunk } else { Refusal::TooLarge }));
+        }
+        if offset > have {
+            return Ok(Kept::Refused(Refusal::Offset));
+        }
+        if end <= have {
+            // Every byte of this piece is here already.
+            return Ok(Kept::Part(have));
+        }
+        let mut at = have;
+        for slice in data[(have - offset) as usize..].chunks(MAX_CHUNK) {
+            match self.chunk(db, &offer.id, &offer.sha256, at, slice, now)? {
+                Stored::Next(next) => at = next,
+                Stored::Done => return Ok(Kept::Whole),
+                Stored::Refused { why, .. } => return Ok(Kept::Refused(why)),
+            }
+        }
+        Ok(Kept::Part(at))
     }
 
     /// Starts a recording from nothing, in place of whatever was arriving for this meeting.
@@ -804,6 +848,24 @@ mod tests {
         // The connection drops here. A new session offers the same file.
         assert_eq!(f.store.offer(&f.db, &offer, sender(Some(PHONE)), 400.0).unwrap(), Ready::From(120_000));
         assert_eq!(send(&f, MEETING, &file, 120_000, 64_000), Stored::Done);
+        assert_eq!(hash_file(&f.root.join("audio").join(format!("{MEETING}.m4a"))).unwrap(), offer.sha256);
+    }
+
+    #[test]
+    fn flash_accepts_overlap_but_never_a_gap_or_another_phone() {
+        let f = fixture();
+        deliver(&f, &[meeting(MEETING, 150.0, false)], Some(PHONE));
+        let file = sample_file(300_000, 3);
+        let offer = offer_for(MEETING, &file);
+        let take = |offset: usize, end: usize| {
+            f.store.take_piece(&f.db, &offer, sender(Some(PHONE)), offset as u64, &file[offset..end], 300.0).unwrap()
+        };
+        assert!(matches!(f.store.take_piece(&f.db, &offer, sender(Some("other")), 0, &file[..8], 300.0).unwrap(), Kept::Refused(_)));
+        assert_eq!(take(0, 120_000), Kept::Part(120_000));
+        assert_eq!(take(0, 120_000), Kept::Part(120_000));
+        assert_eq!(take(190_000, file.len()), Kept::Refused(Refusal::Offset));
+        assert_eq!(take(110_000, file.len()), Kept::Whole);
+        assert_eq!(take(110_000, file.len()), Kept::Whole);
         assert_eq!(hash_file(&f.root.join("audio").join(format!("{MEETING}.m4a"))).unwrap(), offer.sha256);
     }
 
