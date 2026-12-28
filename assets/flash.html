@@ -811,7 +811,18 @@ select {
       if (r.deletions) parts.push(plural(r.deletions, "deletion", "deletions") + " applied.");
       if (r.rejected) parts.push(plural(r.rejected, "item", "items") + " could not be read.");
       if (r.paired) parts.push("This iPhone is now paired with this computer.");
-      parts.push("You can tap Done on the phone.");
+      if (r.audio) {
+        if (r.audio.state === "whole") {
+          parts.push("Recording saved. Confirm this flash on your phone.");
+        } else if (r.audio.state === "part") {
+          parts.push("Part saved (" + count(r.audio.received) + " of " + count(r.audio.bytes) + " bytes). Confirm this flash and send the next part.");
+        } else {
+          parts.push("Recording unavailable. Choose No on the phone. " + (r.audio.why === "offset"
+            ? "Restart this recording from the beginning." : "Try again with a network connection."));
+        }
+      } else {
+        parts.push("You can tap Done on the phone.");
+      }
       setText("resultText", parts.join(" "));
       setText("checkText", checkWords(r.check));
       $("result").hidden = false;

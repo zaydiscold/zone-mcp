@@ -987,7 +987,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_session_replaced_while_it_waits_for_a_place_leaves_at_once() {
-        let state = LinkState::new(Arc::new(Mutex::new(Db::open_in_memory().unwrap())), "desk".to_string());
+        let state = LinkState::new(Arc::new(Mutex::new(Db::open_in_memory().unwrap())), "desk".to_string(), None);
         let every_place = state.sessions.acquire_many(MAX_SESSIONS as u32).await.unwrap();
         let mut first = state.live.claim("phone");
         let waiting = tokio::spawn({

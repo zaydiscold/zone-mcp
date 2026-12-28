@@ -171,7 +171,7 @@ impl AudioStore {
 
     /// What the welcome says about audio, for a phone to know this computer keeps it.
     pub fn capability() -> Value {
-        json!({ "v": VERSION, "max_bytes": MAX_BYTES, "max_chunk": MAX_CHUNK })
+        json!({ "v": VERSION, "max_bytes": MAX_BYTES, "max_chunk": MAX_CHUNK, "flash": true })
     }
 
     fn gate(&self) -> MutexGuard<'_, ()> {

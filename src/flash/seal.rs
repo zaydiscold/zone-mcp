@@ -197,6 +197,24 @@ mod tests {
     }
 
     #[test]
+    fn reads_recording_pieces_without_losing_text_on_a_bad_piece() {
+        let mut body = json!({
+            "t":"flash", "v":1, "phone":{"id":"P"},
+            "items":[{"id":"A","kind":"meeting","created_at":1,"updated_at":1,"text":"x"}],
+            "audio":{"id":"A","mime":"audio/mp4","bytes":10,"offset":3,"duration_s":1.5,
+                     "sha256":"ab".repeat(32),"data":"AQID"}
+        });
+        let read = |v: &Value| parse(v.to_string().as_bytes()).unwrap();
+        let flash = read(&body);
+        let Some(FlashAudio::Piece { offer, offset, data }) = flash.audio else { panic!("expected an audio piece") };
+        assert_eq!((offer.id.as_str(), offset, data), ("A", 3, vec![1,2,3]));
+        body["audio"]["data"] = json!("broken");
+        let bad = read(&body);
+        assert!(matches!(bad.audio, Some(FlashAudio::Unreadable)));
+        assert_eq!(bad.items.len(), 1);
+    }
+
+    #[test]
     fn reads_what_it_can_and_counts_the_rest() {
         let json = br#"{"t":"flash","v":1,"phone":{"id":"P"},"future":true,"items":[
             {"id":"A","kind":"note","created_at":1,"updated_at":1,"text":"x"},

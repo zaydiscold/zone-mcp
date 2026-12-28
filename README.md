@@ -254,6 +254,7 @@ controls:
 | **Keep what I delete here** | Off, as it starts: deleting something on the phone removes its words here too (the computer keeps a record that it existed). On: this computer is never told about your deletes and keeps its copy, so it can hold things the phone no longer has. |
 | **Sync now** | Sends what is waiting. Unless Keep what I delete here is on, it also sends the list of notes and meetings the phone still has, and this computer drops any it holds beyond that list. |
 | **Send everything again** | The whole library again, which is harmless. `zone resync` asks for the same from the computer's side. |
+| **Send one meeting recording instead** | After a network sync with this version, enable Send meeting recordings and choose this option in Flash. Check the title. Confirm each part only when the page says Part saved or Recording saved for the same flash. |
 | **Send by Flash** | [Flash](#flash-sync-with-no-network), for when there is no network. Its screen has "Black and white codes (for older cameras)". |
 | **Send text to your computer** | A clip, below. |
 

@@ -298,6 +298,17 @@ Storing a flash (opening it, pairing the phone when it was sealed with a pairing
 
   With the code only 450 pixels wide (about 4 pixels per module at `c` = 900), all are still read, and so are all of the version 18 codes in a harsh case (turned 10 degrees, blur radius 2, noise plus or minus 10). A picture with no code in it costs under 2 ms while the page waits for a phone, and about 12 ms while codes are in view, when a second reader takes a look too. Sent at the full 1080 pixel square of a 1080p camera, a picture takes about 4 ms. A color picture (below) carries three codes and takes 16 to 21 ms. The data rate counts compressed, sealed bytes: ordinary speech compresses to well under half its size.
 
+### A recording by Flash
+
+The welcome includes `computer.audio.flash = true` when the camera receiver can store recordings.
+The phone requires the recording switch and a separate choice on the Flash screen. A recording
+flash carries one meeting and an `audio` object. The object includes the same `id`, `sha256`,
+`bytes`, `mime` and optional `duration_s` as an audio offer, plus a byte `offset` and base64 `data`.
+Every part repeats the meeting. The receiver stores the text before it attempts the recording.
+The result includes `audio.state` (`part`, `whole` or `refused`), `received` and `bytes`. The camera
+accepts overlapping pieces and refuses gaps. Only a complete verified recording plays. The next
+network sync checks whether the computer still has it. Ordinary flashes omit the audio field.
+
 ### Color Flash
 
 A picture may carry up to three frames at once, one in each color channel. Each is an ordinary frame as above (same `ZF1` format, same session); nothing in a frame says it travelled in color.

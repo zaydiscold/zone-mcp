@@ -821,7 +821,7 @@ fn a_meeting_recording_arrives_resumes_plays_and_goes_with_its_meeting() {
     let cut = phone(&sandbox, &["--url", &pair_url(&sandbox), "--identity", identity, "--addr", &addr, "--count", "100", "--audio", &pair, "--audio-cut-after", "262144"]);
     assert_eq!(cut["result"], "cut", "{cut}");
     // The welcome says this computer keeps audio, and how large a piece may be.
-    assert_eq!(cut["computer"]["audio"], json!({ "v": 1, "max_bytes": 268435456u64, "max_chunk": 262144 }));
+    assert_eq!(cut["computer"]["audio"], json!({ "v": 1, "max_bytes": 268435456u64, "max_chunk": 262144, "flash": true }));
     assert_eq!(cut["stored"], 100, "the words arrived before any audio: {cut}");
     assert_eq!(cut["audio"]["files"][0]["sent"], 262144, "{cut}");
     assert_eq!(total_items(&sandbox), 100);
