@@ -188,7 +188,10 @@ pub fn origin_of(exe: &Path) -> Origin {
         Origin::Homebrew
     } else if text.contains("/.cargo/bin/") {
         Origin::Cargo
-    } else if text.contains("/target/release/") || text.contains("/target/debug/") {
+    } else if text.contains("/target/release/") || text.contains("/target/debug/")
+        || exe.parent().is_some_and(|dir| dir.join(".cargo-lock").is_file())
+    {
+        // Cargo leaves a lock in the profile folder even with a custom target directory.
         Origin::Checkout
     } else {
         Origin::Script
@@ -379,6 +382,18 @@ mod tests {
         assert_eq!(release_of_address("https://github.com/zaydiscold/zone-mcp/releases/tag/"), None);
         assert_eq!(release_of_address("https://github.com/zaydiscold/zone-mcp/releases/tag/nightly"), None);
         assert_eq!(release_of_address("https://example.com/releases/tag/v1/../../x"), None);
+    }
+
+    #[test]
+    fn a_custom_cargo_target_directory_still_owns_the_binary() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("custom-artifacts").join("debug");
+        std::fs::create_dir_all(&profile).unwrap();
+        let program = profile.join("zone");
+        assert_eq!(origin_of(&program), Origin::Script);
+        std::fs::write(profile.join(".cargo-lock"), []).unwrap();
+        assert_eq!(origin_of(&program), Origin::Checkout);
+        assert_eq!(origin_of(&root.path().join("bin").join("zone")), Origin::Script);
     }
 
     #[test]
