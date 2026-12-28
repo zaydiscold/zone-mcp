@@ -640,3 +640,40 @@ fn stress_misread_rates() {
         }
     }
 }
+
+/// ZoneCore's LinkFlash.plan, using the published pairing vector and the
+/// two-part meeting from the playback tests. A 12-chunk limit forces five flashes.
+#[test]
+fn swift_recording_is_only_playable_after_its_last_flash() {
+    use std::io::Read;
+
+    let parts: Vec<Vec<String>> = serde_json::from_str(include_str!("../../tests/fixtures/flash-recording.json")).unwrap();
+    assert!(parts.len() > 1);
+    let db = std::sync::Mutex::new(library(fixture().secret()));
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::audio::AudioStore::open(dir.path()).unwrap();
+    let id = "00000000-0000-4444-8800-000000000123";
+    let mut received = 0;
+    for (i, frames) in parts.iter().enumerate() {
+        let mut receiver = Receiver::new();
+        let mut saved = None;
+        for frame in frames.iter().rev() {
+            if let Step::Complete { shape, payload } = receiver.add(&unbase64(frame)) {
+                let outcome = receive::import_shared(&db, &shape, &payload, NOW, false, Some(&store));
+                let Outcome::Stored(stored) = outcome else { panic!("part {i}: {outcome:?}") };
+                saved = stored.audio;
+            }
+        }
+        let piece = saved.expect("a recording part");
+        let last = i + 1 == parts.len();
+        assert_eq!(piece.state, if last { "whole" } else { "part" }, "{piece:?}");
+        assert_eq!(piece.id.as_deref(), Some(id));
+        assert!(piece.received > received);
+        received = piece.received;
+        assert_eq!(store.playable(&db, id).unwrap().is_some(), last);
+    }
+    let mut actual = Vec::new();
+    store.playable(&db, id).unwrap().unwrap().file.read_to_end(&mut actual).unwrap();
+    assert_eq!(actual.len() as u64, received);
+    assert!(actual == include_bytes!("../../tests/page/two-part-meeting.m4a").as_slice());
+}
