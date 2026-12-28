@@ -570,6 +570,9 @@ impl Receiver {
         match outcome {
             Outcome::NotOpened(reason) => {
                 session.unopened = Some(reason);
+                // It may have opened once and been kept to be stored later, with a key that is
+                // gone now. Then it is checked like any flash that does not open.
+                session.unstored = None;
                 if let Some(assembler) = session.assembler.as_mut() {
                     assembler.did_not_open();
                     session.trouble = assembler.trouble();
@@ -835,7 +838,12 @@ fn store_opened(db: &mut Db, shape: &Shape, owner: &FlashKeyOwner, flash: &seal:
     }
     let (device, paired, offer) = match owner {
         FlashKeyOwner::Device(endpoint_id) => {
-            db.touch_device(endpoint_id, &flash.phone, now).map_err(Problem::Storage)?;
+            if !db.touch_device(endpoint_id, &flash.phone, now).map_err(Problem::Storage)? {
+                // The row went while the flash was being opened: the phone was unpaired, or it
+                // came online for the first time and its row took its endpoint's id. The next
+                // try reads the keys again, and stores it or says the phone is not paired.
+                return Err(Problem::Storage(anyhow::anyhow!("the phone's pairing changed while its flash was being opened")));
+            }
             (endpoint_id.clone(), false, None)
         }
         FlashKeyOwner::Offer(hash) => match db.pair_by_flash(hash, &flash.phone, now).map_err(Problem::Storage)? {
@@ -1416,5 +1424,68 @@ mod tests {
         let outcomes = run(&mut receiver, &mut db, (5..400).map(|i| second_frames.frame(i)), 123.0);
         assert!(matches!(outcomes.as_slice(), [Outcome::Stored(s)] if s.inserted == 300));
         assert_eq!(receiver.status()["session"], reading);
+    }
+
+    /// The library is not held while a flash is opened, so the phone can be unpaired in the
+    /// meantime. Nothing of the flash is stored then, and the next try says why.
+    #[test]
+    fn a_phone_unpaired_while_its_flash_is_opened_stores_nothing() {
+        let mut db = Db::open_in_memory().unwrap();
+        db.create_offer(SECRET, 100.0, 600.0).unwrap();
+        db.admit("endpoint-a", Some(SECRET), &phone("PHONE-A"), 105.0).unwrap();
+        let payload = sealed(SECRET, "PHONE-A", &synthetic_items(0, 5));
+        let shape = Shape { session: 0x8000_0099, total_len: payload.len() as u32, k: 1, chunk: 300 };
+        let Ok((owner, flash)) = open_with_keys(&db.flash_keys(110.0).unwrap(), &payload) else { panic!("not opened") };
+
+        assert!(db.remove_device("endpoint-a").unwrap());
+        let outcome = outcome_from_result(db.atomically(|db| store_opened(db, &shape, &owner, &flash, 115.0)).unwrap());
+        assert!(matches!(&outcome, Outcome::NotStored(why) if why.contains("pairing changed")), "{outcome:?}");
+        assert_eq!((db.total_items().unwrap(), db.stored_flashes().unwrap().len()), (0, 0));
+        let outcome = import(&mut db, &shape, &payload, 118.0);
+        assert!(matches!(&outcome, Outcome::Failed(why) if why.contains("No phone is paired")), "{outcome:?}");
+    }
+
+    /// The other way the row can go: a phone that paired by Flash comes online for the first
+    /// time while its next flash is being opened. It is still paired, so the next try stores it.
+    #[test]
+    fn a_phone_that_comes_online_while_its_flash_is_opened_is_stored_on_the_next_try() {
+        let mut db = Db::open_in_memory().unwrap();
+        db.create_offer(SECRET, 100.0, 600.0).unwrap();
+        assert!(matches!(import_once(&mut db, &sealed(SECRET, "PHONE-A", &synthetic_items(0, 2)), 110.0), Outcome::Stored(_)));
+        let payload = sealed(SECRET, "PHONE-A", &synthetic_items(2, 5));
+        let shape = Shape { session: 0x8000_009a, total_len: payload.len() as u32, k: 1, chunk: 300 };
+        let Ok((owner, flash)) = open_with_keys(&db.flash_keys(120.0).unwrap(), &payload) else { panic!("not opened") };
+
+        assert_eq!(db.admit("endpoint-a", Some(SECRET), &phone("PHONE-A"), 121.0).unwrap(), crate::db::Admission::Known);
+        let outcome = outcome_from_result(db.atomically(|db| store_opened(db, &shape, &owner, &flash, 122.0)).unwrap());
+        assert!(matches!(outcome, Outcome::NotStored(_)), "{outcome:?}");
+        let Outcome::Stored(stored) = import(&mut db, &shape, &payload, 125.0) else { panic!("not stored") };
+        assert_eq!((stored.inserted, stored.device_id.as_deref()), (5, Some("endpoint-a")));
+    }
+
+    /// A flash that waits for the library and then no longer opens (its key went meanwhile) is
+    /// checked against later codes and given up, instead of being tried again for ever.
+    #[test]
+    fn a_waiting_flash_whose_key_went_is_given_up() {
+        let payload = sealed(SECRET, "PHONE-R", &synthetic_items(0, 30));
+        let encoder = Encoder::new(0x8000_00ad, &payload, 300).unwrap();
+        let mut receiver = Receiver { store_retry: Some(Duration::ZERO), ..Receiver::new() };
+        let mut tries = 0;
+        for index in 0..400 {
+            match receiver.add(&encoder.frame(index)) {
+                Step::Complete { shape, payload } => {
+                    tries += 1;
+                    let outcome = if tries == 1 { Outcome::NotStored("busy".to_string()) } else { Outcome::NotOpened(not_paired_words()) };
+                    receiver.finish(shape, &payload, outcome);
+                }
+                Step::GaveUp { reason, .. } => {
+                    assert_eq!((tries, reason), (2, not_paired_words()));
+                    assert_eq!(receiver.status()["state"], "failed");
+                    return;
+                }
+                _ => {}
+            }
+        }
+        panic!("never given up, after {tries} tries");
     }
 }

@@ -21,6 +21,22 @@ final class EventTests: XCTestCase {
         XCTAssertEqual(ActivityWords.route(event.path), "relay, then direct")
     }
 
+    func testReceivingLastsWhileAPhoneSendsAndIsCountedFromWhenItHappened() throws {
+        func event(_ line: String) throws -> ActivityEvent { try XCTUnwrap(EventLineDecoder.decode(line)) }
+        let sending = try event(#"{"seq":5,"at":1000.0,"event":"link_receiving","device":"My iPhone","device_id":"7f7f"}"#)
+        XCTAssertEqual(sending.kind, .linkReceiving)
+        // zone says so again about every 4 seconds while it lasts.
+        XCTAssertGreaterThan(try XCTUnwrap(sending.receivingUntil), Date(timeIntervalSince1970: 1005))
+        XCTAssertFalse(sending.isNews, "the session that ends it is the news")
+        XCTAssertFalse(sending.broughtItems)
+        XCTAssertEqual(ActivityWords.headline(sending), "Receiving from My iPhone")
+
+        let ended = try event(#"{"seq":6,"at":1010.0,"event":"link_session","device":"My iPhone","items":3,"new":3,"changed":0}"#)
+        XCTAssertEqual(ended.receivingUntil, Date(timeIntervalSince1970: 1014))
+        let nothing = try event(#"{"seq":7,"at":1020.0,"event":"link_session","device":"My iPhone","items":3,"new":0,"changed":0}"#)
+        XCTAssertNil(nothing.receivingUntil)
+    }
+
     func testEveryKindOfLineIsUnderstood() throws {
         let lines = [
             #"{"seq":1,"at":1794772800.12,"time":"2026-11-15T12:00:00-08:00","event":"daemon_started","version":"0.1.0","pid":4242,"port":47813}"#,

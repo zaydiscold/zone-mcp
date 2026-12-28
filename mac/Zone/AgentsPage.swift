@@ -186,7 +186,7 @@ struct AgentsPage: View {
                     choice(\.clips, "Clips", "Text you sent to this Mac", shown)
                 }
             }
-            .disabled(model.applyingView || followers.isEmpty && model.agents.contains(where: \.isOn))
+            .disabled(model.applyingView || !model.busyAgents.isEmpty || followers.isEmpty && model.agents.contains(where: \.isOn))
             Text(readLine(choices: choices, followers: followers, exceptions: exceptions))
                 .font(.system(size: 11))
                 .foregroundStyle(Zone.quiet(scheme))

@@ -92,6 +92,7 @@ pub fn describe(event: &Value) -> String {
         "pair_offered" => "A pairing code was shown".to_string(),
         "paired" => format!("{device} paired by {}", if text("via") == "flash" { "Flash" } else { "Link" }),
         "unpaired" => format!("{device} was unpaired"),
+        "link_receiving" => format!("{device} is sending over Link"),
         "link_session" => {
             let seconds = event["duration_s"].as_f64().unwrap_or(0.0);
             let mut line = format!("{device} synced over Link: {} ({}, {seconds:.1} s)", counts(event), text("path"));

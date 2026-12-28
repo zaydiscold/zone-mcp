@@ -28,6 +28,12 @@ pub const PROTOCOL_VERSION: i64 = 1;
 /// it replaces and the new one both count until the old one ends, so three phones can
 /// hand over together and still have room. More than this is refused as `busy`.
 const MAX_SESSIONS: usize = 8;
+/// How long a phone waits for a place before it is told the computer is busy.
+const PLACE_PATIENCE: Duration = Duration::from_millis(1500);
+/// While a phone keeps sending, the feed says so this often (`link_receiving`).
+const RECEIVING_EVERY: Duration = Duration::from_secs(4);
+/// Frames further apart than this are separate sends, not one long one.
+const RECEIVING_GAP: Duration = Duration::from_secs(10);
 
 /// Use a relay other than iroh's defaults: `ZONE_RELAY_URL=https://relay.example.com`.
 pub const ENV_RELAY_URL: &str = "ZONE_RELAY_URL";
@@ -375,21 +381,20 @@ async fn session(
     // A phone that dials again (waking, changing networks, Sync now) replaces the session
     // it already had. Otherwise the new one can be told the computer is busy while the old
     // one sits out its minute of silence, and the items the phone retries have nowhere to land.
-    let claim = state.live.claim(endpoint_id);
-    let permit = match state.sessions.try_acquire() {
-        Ok(permit) => permit,
-        Err(_) => match tokio::time::timeout(Duration::from_millis(1500), state.sessions.acquire()).await {
-            Ok(Ok(permit)) => permit,
-            _ => {
-                state.live.release(endpoint_id, claim.generation);
-                info!("link: refused {short}: busy");
-                refused("busy").await?;
-                return refuse(send, "busy").await;
-            }
-        },
-    };
-    let _permit = permit;
+    let mut claim = state.live.claim(endpoint_id);
     let _claim = ClaimGuard { state: Arc::clone(state), endpoint_id: endpoint_id.to_string(), generation: claim.generation };
+    let _place = match wait_for_place(state, &mut claim.cancel, PLACE_PATIENCE).await {
+        Place::Held(permit) => permit,
+        Place::Replaced => {
+            info!("link: {short} opened a new session, so this one is closing before it began");
+            return Ok(());
+        }
+        Place::Busy => {
+            info!("link: refused {short}: busy");
+            refused("busy").await?;
+            return refuse(send, "busy").await;
+        }
+    };
 
     let (database_id, items, resend_all) = {
         let db = state.db.clone();
@@ -475,6 +480,27 @@ async fn session(
     Ok(())
 }
 
+/// When to say in the feed that a phone is in the middle of sending, so an app can show it
+/// while it happens (`link_session` comes when it is over).
+#[derive(Default)]
+struct Sending {
+    last_frame: Option<std::time::Instant>,
+    said: Option<std::time::Instant>,
+}
+
+impl Sending {
+    /// A frame of items arrived. True when the feed should say so now.
+    fn frame(&mut self, now: std::time::Instant) -> bool {
+        let goes_on = self.last_frame.is_some_and(|last| now.duration_since(last) < RECEIVING_GAP);
+        self.last_frame = Some(now);
+        let due = goes_on && self.said.is_none_or(|said| now.duration_since(said) >= RECEIVING_EVERY);
+        if due {
+            self.said = Some(now);
+        }
+        due
+    }
+}
+
 /// What one session carried.
 #[derive(Default)]
 struct Tally {
@@ -510,6 +536,7 @@ async fn exchange(
     let mut seen_path = path_kind(connection).to_string();
     // The recording this session is receiving: its meeting and the hash it was offered under.
     let mut receiving: Option<(String, String)> = None;
+    let mut sending = Sending::default();
     loop {
         let frame = tokio::select! {
             biased;
@@ -555,6 +582,7 @@ async fn exchange(
                     let device_id = phone.id.clone();
                     let path = path_kind(connection);
                     let phone_name = phone.name.clone();
+                    let still_sending = sending.frame(std::time::Instant::now());
                     blocking(move || {
                         let now = paths::now_unix();
                         let mut db = db.lock().map_err(poisoned)?;
@@ -567,6 +595,9 @@ async fn exchange(
                         // when they turned that on.
                         let arrival = crate::clip::Arrival { carrier: Carrier::Link, device: phone_name.as_deref(), device_id: Some(&endpoint_id), now };
                         crate::clip::arrived(&db, &parsed, &changed, &arrival);
+                        if still_sending {
+                            events::record(&db, "link_receiving", json!({ "device": phone_name, "device_id": endpoint_id }));
+                        }
                         Ok(applied)
                     })
                     .await?
@@ -755,6 +786,29 @@ fn poisoned<T>(_: std::sync::PoisonError<T>) -> anyhow::Error {
     anyhow!("the library is unavailable after an earlier failure")
 }
 
+/// How the wait for a place among the sessions ended.
+enum Place<'a> {
+    Held(tokio::sync::SemaphorePermit<'a>),
+    /// The phone dialed again meanwhile: the newer session is the one it uses.
+    Replaced,
+    /// Every place stayed taken.
+    Busy,
+}
+
+/// Waits up to `patience` for one of the [`MAX_SESSIONS`] places. A session replaced while it
+/// waits leaves the queue at once, and is never told the computer is busy: its phone is
+/// already being served.
+async fn wait_for_place<'a>(state: &'a LinkState, cancel: &mut watch::Receiver<bool>, patience: Duration) -> Place<'a> {
+    tokio::select! {
+        biased;
+        _ = cancel.wait_for(|replaced| *replaced) => Place::Replaced,
+        place = tokio::time::timeout(patience, state.sessions.acquire()) => match place {
+            Ok(Ok(permit)) => Place::Held(permit),
+            _ => Place::Busy,
+        },
+    }
+}
+
 /// Runs database work off the async threads.
 async fn blocking<T, F>(work: F) -> Result<T>
 where
@@ -929,5 +983,45 @@ mod tests {
         assert_eq!(pong_for(&json!({ "t": "ping", "n": "a" }))["n"], "a");
         assert!(pong_for(&json!({ "t": "ping" })).get("n").is_none());
         assert!(pong_for(&json!({ "t": "ping", "n": { "no": true } })).get("n").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_session_replaced_while_it_waits_for_a_place_leaves_at_once() {
+        let state = LinkState::new(Arc::new(Mutex::new(Db::open_in_memory().unwrap())), "desk".to_string());
+        let every_place = state.sessions.acquire_many(MAX_SESSIONS as u32).await.unwrap();
+        let mut first = state.live.claim("phone");
+        let waiting = tokio::spawn({
+            let state = Arc::clone(&state);
+            async move { matches!(wait_for_place(&state, &mut first.cancel, Duration::from_secs(60)).await, Place::Replaced) }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let mut second = state.live.claim("phone");
+        assert!(tokio::time::timeout(Duration::from_secs(5), waiting).await.expect("it left the queue").unwrap());
+
+        // With every place taken the newer one is told so; with one free it gets in.
+        assert!(matches!(wait_for_place(&state, &mut second.cancel, Duration::from_millis(20)).await, Place::Busy));
+        drop(every_place);
+        let place = wait_for_place(&state, &mut second.cancel, Duration::from_millis(20)).await;
+        assert!(matches!(place, Place::Held(_)));
+
+        // Replaced after it got its place: the session itself still hears of it.
+        let _third = state.live.claim("phone");
+        assert!(*second.cancel.borrow());
+        // Replaced before it even asked: it takes no place, though one is free.
+        assert!(matches!(wait_for_place(&state, &mut second.cancel, Duration::from_millis(20)).await, Place::Replaced));
+        assert_eq!(state.sessions.available_permits(), MAX_SESSIONS - 1);
+    }
+
+    #[test]
+    fn a_long_send_is_said_while_it_lasts_and_a_short_one_is_not() {
+        let start = std::time::Instant::now();
+        let at = |seconds: u64| start + Duration::from_secs(seconds);
+        let mut sending = Sending::default();
+        // One frame is over before anyone could look. The second says there is more.
+        assert_eq!([0, 0, 1, 3].map(|s| sending.frame(at(s))), [false, true, false, false]);
+        // Said again while it goes on, but not for every frame.
+        assert_eq!([4, 5, 8].map(|s| sending.frame(at(s))), [true, false, true]);
+        // A phone that keeps its session open and sends one thing a minute is not sending.
+        assert_eq!([60, 120, 180].map(|s| sending.frame(at(s))), [false, false, false]);
     }
 }

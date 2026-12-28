@@ -244,6 +244,10 @@ fn link_pairing_and_sync_over_iroh() {
     }
     assert_eq!(report["stored"], 600);
     assert_eq!(report["path"], "direct", "a loopback address was given, so the path is direct");
+    // The feed says the phone is sending while it is, and what it sent when it is done.
+    let kinds = feed_kinds(&feed(&sandbox, &[]));
+    let sending = kinds.iter().position(|kind| kind == "link_receiving").unwrap_or_else(|| panic!("{kinds:?}"));
+    assert!(sending < kinds.iter().position(|kind| kind == "link_session").unwrap(), "{kinds:?}");
     let database_id = report["computer"]["id"].as_str().unwrap().to_string();
 
     // Row counts by kind match what was sent.
@@ -2578,6 +2582,29 @@ impl Mcp {
         self.send(&json!({ "jsonrpc": "2.0", "method": method, "params": params }));
     }
 
+    /// Waits up to `patience` for the server to have sent all of these notifications.
+    fn wait_for(&mut self, methods: &[&str], patience: Duration) {
+        let deadline = Instant::now() + patience;
+        let mut heard: Vec<String> = Vec::new();
+        while !methods.iter().all(|m| heard.iter().any(|h| h == m)) {
+            assert!(Instant::now() < deadline, "waiting for {methods:?}, the server only said {heard:?}");
+            std::thread::sleep(Duration::from_millis(100));
+            // Everything it said before it answers this is read on the way.
+            let id = self.next_id;
+            self.next_id += 1;
+            self.send(&json!({ "jsonrpc": "2.0", "id": id, "method": "ping" }));
+            loop {
+                let mut line = String::new();
+                assert!(self.stdout.read_line(&mut line).unwrap() > 0, "zone mcp closed its output");
+                let message: Value = serde_json::from_str(&line).unwrap();
+                if message["id"] == id {
+                    break;
+                }
+                heard.extend(message["method"].as_str().map(str::to_string));
+            }
+        }
+    }
+
     fn request(&mut self, method: &str, params: Value) -> Value {
         let id = self.next_id;
         self.next_id += 1;
@@ -2615,6 +2642,28 @@ impl Drop for Mcp {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// The server looks at the agents switch every 2 seconds. A list the client read while the
+/// switch was in another position for less than that is out of date all the same.
+#[test]
+fn a_list_read_between_two_looks_at_the_switch_is_said_to_have_changed() {
+    let sandbox = Sandbox::new();
+    let mut mcp = Mcp::start(&sandbox, &[]);
+    let (tools, prompts, resources) =
+        ("notifications/tools/list_changed", "notifications/prompts/list_changed", "notifications/resources/list_changed");
+    // Reading the templates while access is off says nothing about the resources, which the
+    // client may still hold from before.
+    sandbox.ok(&["agents", "off"]);
+    assert!(mcp.request("resources/templates/list", json!({}))["result"]["resourceTemplates"].as_array().unwrap().is_empty());
+    mcp.wait_for(&[tools, prompts, resources], Duration::from_secs(20));
+    // The server has just looked at the switch. All of this fits before its next look.
+    sandbox.ok(&["agents", "on"]);
+    assert!(mcp.request("tools/list", json!({}))["result"]["tools"].as_array().unwrap().len() > 1);
+    assert!(!mcp.request("resources/templates/list", json!({}))["result"]["resourceTemplates"].as_array().unwrap().is_empty());
+    sandbox.ok(&["agents", "off"]);
+    // The switch is where the last look left it, but the client read two lists in between.
+    mcp.wait_for(&[tools, resources], Duration::from_secs(20));
 }
 
 #[test]

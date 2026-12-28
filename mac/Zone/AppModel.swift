@@ -149,6 +149,8 @@ final class AppModel {
     @ObservationIgnored private var refreshing = false
     @ObservationIgnored private var refreshQueued = false
     @ObservationIgnored private var libraryDirty = true
+    /// When today's count was read: it is read again when the library changes, or the day.
+    @ObservationIgnored private var todayReadAt = Date.distantPast
     @ObservationIgnored private var lastRefresh = Date.distantPast
     @ObservationIgnored private var ownerCache: (pid: Int, owner: DaemonOwner)?
     @ObservationIgnored private var daemonStartedAt = Date.distantPast
@@ -162,6 +164,8 @@ final class AppModel {
     @ObservationIgnored private var lastKickstart = Date.distantPast
     @ObservationIgnored private var pairingStarted = Date.distantPast
     @ObservationIgnored private var pairingKnown: [String: Double] = [:]
+    /// Counts the codes asked for and given up, so a code that arrives late is not shown.
+    @ObservationIgnored private var pairingAttempt = 0
     @ObservationIgnored private var noticeToken = 0
     @ObservationIgnored private var userPath: String
     @ObservationIgnored private var lastLocalNetworkLook = Date.distantPast
@@ -369,7 +373,8 @@ final class AppModel {
                     daemon = .problem(error.localizedDescription)
                 }
             }
-            if libraryDirty {
+            let changed = libraryDirty
+            if changed {
                 libraryDirty = false
                 if let list = try? await client.recent(limit: 100) {
                     recent = list.items
@@ -378,8 +383,11 @@ final class AppModel {
                 await readLatestClip()
                 await readPinned()
             }
-            if let today = try? await client.today() {
+            if changed { todayReadAt = .distantPast }
+            let asked = Date()
+            if !Calendar.current.isDate(todayReadAt, inSameDayAs: asked), let today = try? await client.today() {
                 todayCount = today.items
+                todayReadAt = asked
             }
             await watchPairing()
         } while refreshQueued
@@ -436,7 +444,7 @@ final class AppModel {
         guard Date().timeIntervalSince(since) >= 3, Date().timeIntervalSince(lastKickstart) >= 20 else { return }
         lastKickstart = Date()
         let label = ZoneEnvironment.legacyLabel
-        await Task.detached { ProcessLookup.kickstartLaunchdAgent(label: label) }.value
+        _ = await Task.detached { ProcessLookup.kickstartLaunchdAgent(label: label) }.value
         Task {
             try? await Task.sleep(for: .milliseconds(800))
             await refresh()
@@ -453,7 +461,8 @@ final class AppModel {
     /// Waits a short while for zone to be running, for something asked for while it starts.
     func waitUntilRunning(seconds: Double = 30) async -> Bool {
         let deadline = Date().addingTimeInterval(seconds)
-        while !isRunning, Date() < deadline {
+        // A sleep in a cancelled task ends at once, so without the check it would spin.
+        while !isRunning, !Task.isCancelled, Date() < deadline {
             await refresh()
             if isRunning { break }
             try? await Task.sleep(for: .milliseconds(500))
@@ -556,23 +565,29 @@ final class AppModel {
     // MARK: What just happened
 
     private func take(_ event: ActivityEvent) {
-        guard feed.add(event) else { return }
+        // A phone in the middle of a long send is shown while it lasts, not listed.
+        guard event.kind == .linkReceiving || feed.add(event) else { return }
         // Events from before the app opened are history: they fill the list, nothing more.
         guard event.date > launched.addingTimeInterval(-3) else { return }
-        if event.broughtItems {
-            syncingUntil = Date().addingTimeInterval(4)
-            libraryDirty = true
-        }
+        if let until = event.receivingUntil { showReceiving(until: until) }
+        if event.broughtItems { libraryDirty = true }
         if event.kind == .paired, case let .waiting(code) = pairing, event.date >= pairingStarted.addingTimeInterval(-1) {
             // When zone names its codes, only the phone that used this very code counts.
             let thisCode = code.id == nil || event.offer == nil || code.id == event.offer
             if thisCode {
                 pairing = .paired(name: event.device ?? "Your iPhone", deviceID: event.deviceID ?? "")
-                syncingUntil = Date().addingTimeInterval(4)
+                showReceiving(until: event.date.addingTimeInterval(4))
                 Task { await askForLocalNetwork() }
             }
         }
         Task { await refresh() }
+    }
+
+    /// Says "Receiving" until then. Never shortens it: the end of one phone's sync says
+    /// nothing about another that is still sending.
+    private func showReceiving(until: Date) {
+        now = Date()
+        syncingUntil = max(syncingUntil, until)
     }
 
     /// Turns "3 items" into "3 dictations" for small arrivals, by looking at what the
@@ -699,12 +714,16 @@ final class AppModel {
 
     func startPairing() async {
         guard pairing != .loading else { return }
+        pairingAttempt += 1
+        let attempt = pairingAttempt
         pairing = .loading
         do {
             let known = (try? await client.devices()) ?? []
+            guard attempt == pairingAttempt else { return }
             pairingKnown = Dictionary(uniqueKeysWithValues: known.map { ($0.endpointID, $0.pairedAt ?? 0) })
             pairingStarted = Date()
             let code = try await client.pair()
+            guard attempt == pairingAttempt else { return }
             if env.isSandbox {
                 // A test run has no phone to scan the code, so the link is left where a
                 // stand-in phone (scripts/dev-sandbox.sh phone) can pick it up.
@@ -713,11 +732,13 @@ final class AppModel {
             }
             pairing = .waiting(code)
         } catch {
+            guard attempt == pairingAttempt else { return }
             pairing = .failed(error.localizedDescription)
         }
     }
 
     func stopPairing() {
+        pairingAttempt += 1
         pairing = .idle
     }
 
@@ -730,7 +751,7 @@ final class AppModel {
         }
         if let fresh, case .waiting = pairing {
             pairing = .paired(name: fresh.name, deviceID: fresh.endpointID)
-            syncingUntil = Date().addingTimeInterval(4)
+            showReceiving(until: Date().addingTimeInterval(4))
             libraryDirty = true
             refreshQueued = true
             Task { await askForLocalNetwork() }
@@ -801,25 +822,25 @@ final class AppModel {
     /// with a limit of their own keep it.
     func setSharedView(_ view: AgentView) async {
         let old = sharedView
-        guard view != old, !applyingView else { return }
+        // An app being connected or disconnected right now would be written twice, and the
+        // write that ends last wins: a disconnected app could come back.
+        guard view != old, !applyingView, busyAgents.isEmpty else { return }
         let followers = SharedView.followers(agents, shared: old)
         guard !followers.isEmpty else { return }
         applyingView = true
+        defer { applyingView = false }
         agentError = nil
         agentNotice = nil
         var failed: [String] = []
         for agent in followers {
-            busyAgents.insert(agent.id)
             do {
                 try await agentsClient.connect(agent, view: view)
             } catch {
                 failed.append("\(agent.title): \(error.localizedDescription)")
             }
-            busyAgents.remove(agent.id)
             for place in agent.places { agentTests[place.path] = nil }
         }
         await loadAgents()
-        applyingView = false
         if !failed.isEmpty { agentError = failed.joined(separator: "\n") }
     }
 
@@ -912,8 +933,11 @@ final class AppModel {
         }
     }
 
+    /// True while this app's settings are being written, alone or with all the others.
+    func isBusy(_ agent: Agent) -> Bool { applyingView || busyAgents.contains(agent.id) }
+
     private func changeAgent(_ agent: Agent, _ work: @escaping () async throws -> Void) async {
-        guard !busyAgents.contains(agent.id) else { return }
+        guard !isBusy(agent) else { return }
         busyAgents.insert(agent.id)
         agentError = nil
         agentNotice = nil
@@ -1425,6 +1449,6 @@ final class AppModel {
     func finishWelcome() {
         state.welcomeDone = true
         state.welcomeStep = 0
-        pairing = .idle
+        stopPairing()
     }
 }

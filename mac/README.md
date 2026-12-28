@@ -298,7 +298,8 @@ The app owns the background service.
 - **What just happened** (what makes the header say "Receiving", fills the floating window's
   last arrival, and names a new pairing) comes from `zone events --json --follow` (and if that follower ever
   ends, it is started again with `--after` the last event seen, so nothing is missed or
-  shown twice). When the app is attached to an older zone that does not write events down,
+  shown twice). During a long sync zone writes `link_receiving` every few seconds, so the
+  header says so from start to end. When the app is attached to an older zone that does not write events down,
   it reads `zone.log` instead. Both sit behind one small protocol, `ActivitySource`, and
   the app changes from one to the other by itself (after taking over, for example).
 - **Pairing** shows the code from `zone pair --json`, and knows it worked when the `paired`

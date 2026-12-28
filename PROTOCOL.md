@@ -155,7 +155,7 @@ A phone may send `{"t":"ping"}` at any time after welcome, and the computer answ
 
 The computer ignores a frame whose `t` it does not know. **The phone does not**: Zone for iPhone, 1.0.10 included, ends the session on a `t` its decoder does not know. So the computer never sends a new kind of frame unless the phone asked for it in that session, and anything new the computer can do is said in `welcome`, where unknown fields are ignored.
 
-A phone has one session. Dialing again (waking, changing networks, Sync now) replaces the session already open from that phone: the earlier one ends, the new one is welcomed, and anything the earlier one had not acknowledged stays pending on the phone. Sending it again is harmless. A different phone is not affected. Three phones can stay connected at once, including while each of them is handing a new dial over the session it replaces. `busy` is only when other phones already hold every session.
+A phone has one session. Dialing again (waking, changing networks, Sync now) replaces the session already open from that phone: the earlier one ends, the new one is welcomed, and anything the earlier one had not acknowledged stays pending on the phone. Sending it again is harmless. A different phone is not affected. Three phones can stay connected at once, including while each of them is handing a new dial over the session it replaces. The computer holds eight sessions at once, counting one that is being replaced. A phone that finds them all taken waits up to 1.5 seconds for a place and is then refused `busy`.
 
 Rules:
 
