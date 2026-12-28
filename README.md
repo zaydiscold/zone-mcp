@@ -8,7 +8,7 @@ dictation, note and meeting transcript lands in a SQLite library on your compute
 after you make it, over any network, end to end encrypted, with no account and no Zone server.
 
 One small program (about 7 MB, Rust) is all of it: the background service, a command line, an MCP
-server for agents, and a local history page.
+server for agents, and a local history page. It runs on **macOS, Windows and Linux**.
 
 <p align="center">
   <img src="docs/media/agent.gif" width="88%" alt="Claude Code asked what was said on Wednesday between noon and 5pm, answering from the zone MCP">
@@ -55,7 +55,7 @@ The wire format between phone and computer is in [PROTOCOL.md](PROTOCOL.md).
 | Link with a real iPhone | Works. A real iPhone 15 Pro paired with a Mac sent a library of 1,764 items in about a second, starting on the relay and moving to a direct connection, and new dictations followed within seconds. Tested on Wi-Fi; cellular and strict company networks are not tested yet. |
 | Link across computers | A stand-in phone on a Mac paired with Windows 10 over real iroh: direct, relay only, and found by endpoint id alone. |
 | Backup folder import | Works with real Zone backups and synthetic ones. |
-| MCP server, command line, web page | Works on macOS; registration checked against the real config files of 20 AI clients. |
+| MCP server, command line, web page | Works on macOS, Windows and Linux. Every push runs the whole test suite on all three (Windows on x64 and ARM64), including a full MCP conversation over stdio and registering with each AI client. On macOS, registration was also checked against the real config files of 20 AI clients. |
 | Flash, black and white and color | Tested with pictures and recordings from the iPhone app's own code, and a simulated webcam. **Not yet tested with a real phone held up to a real camera**, so how it copes with glare, blur and distance is still unknown. |
 | Clips (text sent from the phone) | The computer's side works and is tested with a stand-in phone. A clip with accents, Japanese and an emoji reached the real clipboard exactly: on a Mac from a zone started by launchd (`pbcopy`), on Windows 10 (`clip.exe`), and on Linux under a virtual X11 display (`xclip`, `xsel`). The iPhone app's side (Settings > Computers > Send text to your computer, a share sheet action and a Shortcut) was tested in the iOS simulator against a real zone: clips arrived in 0.2 to 1.4 seconds. **Not yet sent from a real iPhone.** Wayland's `wl-copy` is written and has not been run. |
 | Downloads and one-line installs | Each published [release](https://github.com/zaydiscold/zone-mcp/releases) has a universal Mac command-line program and builds for Windows and Linux (ARM64 for Windows from 0.1.4 on, which is also the first with a Mac disk image). The installers take the latest published release and verify the archive against its SHA-256 checksums before installing. What each version has is under [Versions](#versions). |
@@ -64,11 +64,7 @@ The wire format between phone and computer is in [PROTOCOL.md](PROTOCOL.md).
 
 ## Install
 
-<!-- mac-app -->
-**Mac menu bar app.** Download [Zone.dmg](https://github.com/zaydiscold/zone-mcp/releases/download/v0.1.4/Zone.dmg), drag Zone to Applications, and open it. The app includes `zone` and walks you through pairing your phone. The disk image comes with release 0.1.4: if the link says Not Found, that release is not published yet, so use the command line below or build the app from [mac/](mac/README.md).
-<!-- /mac-app -->
-
-For the command line on Mac or Linux, or the tray app and command line on Windows, run the installer for your system. It runs under your user account.
+zone runs on macOS, Windows and Linux. For the command line on Mac or Linux, or the tray app and command line on Windows, run the installer for your system. It runs under your user account.
 
 **macOS and Linux**
 
@@ -81,6 +77,10 @@ curl -fsSL https://raw.githubusercontent.com/zaydiscold/zone-mcp/main/install.sh
 ```powershell
 irm https://raw.githubusercontent.com/zaydiscold/zone-mcp/main/install.ps1 | iex
 ```
+
+<!-- mac-app -->
+**Mac menu bar app.** Download [Zone.dmg](https://github.com/zaydiscold/zone-mcp/releases/download/v0.1.4/Zone.dmg), drag Zone to Applications, and open it. The app includes `zone` and walks you through pairing your phone. The disk image comes with release 0.1.4: if the link says Not Found, that release is not published yet, so use the command line below or build the app from [mac/](mac/README.md).
+<!-- /mac-app -->
 
 The script downloads the latest [release](https://github.com/zaydiscold/zone-mcp/releases) for your
 computer, checks it against the release's `SHA256SUMS`, and puts `zone` in `~/.local/bin`
