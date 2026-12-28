@@ -94,16 +94,11 @@ fn lock(inner: &Inner) -> MutexGuard<'_, Shared> {
 
 impl FlashWorker {
     /// Starts the thread for the library `db`, which already knows the flashes it stored.
-    pub fn start(db: Arc<Mutex<Db>>) -> FlashWorker {
-        FlashWorker::start_waiting(db, WAIT)
-    }
-
-    /// [`FlashWorker::start`] on a computer that keeps the recording a flash carries.
     pub fn start_keeping(db: Arc<Mutex<Db>>, audio: Option<Arc<crate::audio::AudioStore>>) -> FlashWorker {
         FlashWorker::start_with(db, WAIT, audio)
     }
 
-    /// [`FlashWorker::start`] with another longest wait (tests wait longer, to be exact).
+    #[cfg(test)]
     pub fn start_waiting(db: Arc<Mutex<Db>>, wait: Duration) -> FlashWorker {
         FlashWorker::start_with(db, wait, None)
     }

@@ -6,15 +6,11 @@ always the sender. The computer keeps a copy in SQLite and serves it to people a
 
 Text travels, and audio only when the person asks for it. Voice prints and the tags a person puts
 on notes never leave the phone by any carrier here (a backup folder holds more, and zone reads only
-the text from it). Audio leaves the phone in one case: the recording of a finished meeting,
-compressed, over Link, to a computer where the person turned on Send meeting recordings for that
-computer. That switch is off until they turn it on. See [Meeting recordings](#meeting-recordings).
-
-This document was last checked against both sides on 2026-12-03: Zone for iPhone 1.0.7
-(`ZoneCore/Sources/ZoneCore/Link` in the app's source) and zone on `main` after 0.1.4. Where one
-side does less than the text allows, the text says which. Meeting recordings were added and
-checked on 2026-12-22 against the first build of each side that has them (the phone's 1.0.10
-and zone after 0.1.4); no earlier build of either side sends or keeps audio.
+the text from it). Zone for iPhone 1.0.11 and zone 0.1.5 support sending compressed recordings of
+finished meetings. The person enables Send meeting recordings for each computer separately
+after a Link sync. The phone can then send the recordings over Link, or the person can choose
+a waiting recording in Flash and confirm each part. Ordinary Flash transfers remain text only.
+See [Meeting recordings](#meeting-recordings).
 
 Three carriers move the same items. All of them end in the same upsert into the same database.
 
@@ -59,7 +55,7 @@ One item is one JSON object. Unknown fields are ignored by receivers and never a
 - `engine`, `status`: passed through from the phone, may be null.
 - `extra`: kind-specific details, all optional, and a receiver ignores keys it does not know.
   - Meeting: `{"segments":[{"speaker":"Name or null","start":12.5,"end":15.0,"text":"..."}],"diarizer":"..."}`. `start` and `end` are seconds of audio from the start of the recording. `diarizer` names what told the speakers apart. When the item would pass 1 MiB with its segments, the phone leaves `segments` out and sends `"segments_omitted": true`; `text` is still whole.
-    - Short times for such a meeting (Zone for iPhone 1.0.10 and later; earlier builds send none): next to `segments_omitted` the phone sends `"segment_times": [[0, 2.5, 0], [2.5, 4, null], ...]` and `"segment_speakers": ["Ada", ...]`. There is one `[start, end, speaker]` for each line of `text`, in order, in seconds rounded to hundredths, and `speaker` is a place in `segment_speakers` or `null` for a line with no speaker. The phone leaves both out when the lines and the segments do not match one for one, or when the item would still pass 1 MiB. The computer puts lines and times back together only when there is exactly one time per line and each line starts with the name its time points at; otherwise the meeting has no times, as before. This is what lets a long meeting's recording still play from a turn.
+    - Short times for such a meeting (Zone for iPhone 1.0.11 and later; earlier builds send none): next to `segments_omitted` the phone sends `"segment_times": [[0, 2.5, 0], [2.5, 4, null], ...]` and `"segment_speakers": ["Ada", ...]`. There is one `[start, end, speaker]` for each line of `text`, in order, in seconds rounded to hundredths, and `speaker` is a place in `segment_speakers` or `null` for a line with no speaker. The phone leaves both out when the lines and the segments do not match one for one, or when the item would still pass 1 MiB. The computer puts lines and times back together only when there is exactly one time per line and each line starts with the name its time points at; otherwise the meeting has no times, as before. This is what lets a long meeting's recording still play from a turn.
   - Dictation: `recognized` (what the recognizer heard, when `text` reads differently), `recovered_from` (Unix seconds), `destination`, `interruptions` (a count).
   - Not sent, by any version so far: which speaker is the phone's owner when that speaker has a name, whether a name was typed or guessed, the stretches of a meeting that were not recorded, and a note's tags.
 - `rev`: an opaque version string chosen by the sender (the phone uses a hash of the record's content). The computer stores it and never interprets it.

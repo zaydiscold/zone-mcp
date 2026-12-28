@@ -105,26 +105,46 @@ pub struct Turn {
     pub start: Option<f64>,
     /// When the turn's last line ended, where the phone sent line ends.
     pub end: Option<f64>,
+    /// Sum of timed speech, excluding pauses between consecutive lines.
+    pub speech_s: f64,
     pub text: String,
 }
 
 /// A meeting's turns, from `extra.segments` when it has them and from its text lines when
 /// not. Segments in a row by the same speaker are one turn.
 pub fn turns(row: &Row) -> Vec<Turn> {
+    transcript(row, false)
+}
+
+pub fn transcript(row: &Row, lines: bool) -> Vec<Turn> {
     let extra: Value = serde_json::from_str(&row.extra).unwrap_or(Value::Null);
     let mut turns: Vec<Turn> = Vec::new();
+    let mut previous_end: Option<f64> = None;
     let mut push = |speaker: Option<String>, start: Option<f64>, end: Option<f64>, text: &str| {
         let text = text.trim();
         if text.is_empty() {
             return;
         }
+        let start = start.filter(|s| s.is_finite() && *s >= 0.0);
+        let end = end.filter(|e| e.is_finite() && start.is_some_and(|s| *e >= s));
+        // Count overlapping lines from the same speaker once, in either view.
+        if speaker.is_none() || turns.last().is_none_or(|last| last.speaker != speaker) {
+            previous_end = None;
+        }
+        let speech_s = start.zip(end).map_or(0.0, |(a, b)| (b - a.max(previous_end.unwrap_or(a))).max(0.0));
+        if let Some(stop) = end {
+            previous_end = Some(stop.max(previous_end.unwrap_or(stop)));
+        }
         match turns.last_mut() {
-            Some(last) if last.speaker == speaker && speaker.is_some() => {
+            Some(last) if !lines && last.speaker == speaker && speaker.is_some() => {
                 last.text.push(' ');
                 last.text.push_str(text);
-                last.end = end.or(last.end);
+                last.speech_s += speech_s;
+                if let Some(stop) = end {
+                    last.end = Some(stop.max(last.end.unwrap_or(stop)));
+                }
             }
-            _ => turns.push(Turn { speaker, start, end, text: text.to_string() }),
+            _ => turns.push(Turn { speaker, start, end, speech_s, text: text.to_string() }),
         }
     };
     let rebuilt = extra.get("segments").and_then(Value::as_array).is_none_or(|segments| segments.is_empty()).then(|| timed_lines(row, &extra)).flatten();
@@ -164,7 +184,7 @@ pub fn turns(row: &Row) -> Vec<Turn> {
 /// line's time.
 fn timed_lines(row: &Row, extra: &Value) -> Option<Vec<Value>> {
     let times = extra.get("segment_times")?.as_array()?;
-    let names: Vec<&str> = extra.get("segment_speakers").and_then(Value::as_array).map(|names| names.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+    let names = extra.get("segment_speakers").and_then(Value::as_array);
     let lines: Vec<&str> = row.text.split('\n').collect();
     if times.is_empty() || lines.len() != times.len() {
         return None;
@@ -176,7 +196,7 @@ fn timed_lines(row: &Row, extra: &Value) -> Option<Vec<Value>> {
         let end = time.get(1)?.as_f64().filter(|t| t.is_finite() && *t >= start)?;
         let speaker = match time.get(2) {
             None | Some(Value::Null) => None,
-            Some(place) => Some(*names.get(usize::try_from(place.as_u64()?).ok()?)?),
+            Some(place) => Some(names?.get(usize::try_from(place.as_u64()?).ok()?)?.as_str()?),
         };
         // The line starts with the speaker's name as the phone wrote it. A line that does
         // not is not the line these times were made for.
@@ -474,6 +494,20 @@ mod tests {
     }
 
     #[test]
+    fn speaker_time_ignores_pauses_and_overlapping_lines_in_both_views() {
+        let mut meeting = row(9, "meeting", 1_794_960_000.0, "Ada: one\nAda: two\nAda: three");
+        meeting.extra = json!({
+            "segment_speakers": ["Ada"],
+            "segment_times": [[1.0, 4.0, 0], [3.0, 6.0, 0], [50.0, 52.0, 0]],
+        }).to_string();
+        for lines in [false, true] {
+            let got = transcript(&meeting, lines);
+            assert_eq!(got.len(), if lines { 3 } else { 1 });
+            assert_eq!(got.iter().map(|t| t.speech_s).sum::<f64>(), 7.0);
+        }
+    }
+
+    #[test]
     fn a_long_meeting_keeps_its_times_in_the_short_form() {
         // A meeting too long for its segments to travel: the words, and one time per line.
         let mut meeting = row(9, "meeting", 1_794_960_000.0, "Ada: hello there\nAda: and welcome\n(laughter)\nGrace Hopper: thank you: all");
@@ -483,7 +517,7 @@ mod tests {
             "segment_times": [[0.0, 2.0, 0], [2.0, 4.5, 0], [4.5, 5.0, null], [65.5, 70.0, 1]],
         })
         .to_string();
-        let got: Vec<(Option<String>, Option<f64>, Option<f64>, String)> = turns(&meeting).into_iter().map(|t| (t.speaker, t.start, t.end, t.text)).collect();
+        let got: Vec<_> = turns(&meeting).into_iter().map(|t| (t.speaker, t.start, t.end, t.text)).collect();
         assert_eq!(
             got,
             vec![
@@ -500,6 +534,8 @@ mod tests {
             assert!(!turns.is_empty());
             assert!(turns.iter().all(|t| t.start.is_none()), "{extra}");
         };
+        // Dropping the invalid slot would attach the wrong name to index zero.
+        untimed(json!({ "segment_speakers": [null, "Ada", "Grace Hopper"], "segment_times": [[0.0, 2.0, 0], [2.0, 4.5, 0], [4.5, 5.0, null], [65.5, 70.0, 1]] }));
         // One time too few, a speaker that is not in the list, a line that is not that
         // speaker's, a time that is not a number, an end before its start, no names at all.
         untimed(json!({ "segment_speakers": ["Ada", "Grace Hopper"], "segment_times": [[0.0, 2.0, 0], [2.0, 4.5, 0], [4.5, 5.0, null]] }));

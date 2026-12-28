@@ -2689,6 +2689,15 @@ fn mcp_round_trip_over_stdio() {
     let list_description = tools[0]["description"].as_str().unwrap();
     assert!(list_description.contains("typed by voice") && list_description.contains("voice notes") && list_description.contains("meeting transcripts"));
 
+    let around = mcp.tool("get_meeting", json!({
+        "id": "E0000000-0000-4000-8000-000000000001", "query": "Friday", "lines": true, "context": 1
+    }));
+    assert_eq!(around["matched"], 1);
+    assert_eq!(around["returned"], 2);
+    assert_eq!(around["turns"][0]["match"], false);
+    assert_eq!(around["turns"][1]["match"], true);
+    assert_eq!(around["turns"][1]["end_s"], 9.0);
+
     // sync_status: the clock an agent needs to resolve "Wednesday", and the counts.
     let status = mcp.tool("sync_status", json!({}));
     assert!(status["now"]["weekday"].is_string() && status["now"]["timezone"].is_string() && status["now"]["utc_offset"].is_string());

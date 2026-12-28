@@ -243,7 +243,11 @@ final class AppModel {
 
     /// "Zone 0.1.2". The zone inside is named only when it is another version.
     var versionLine: String {
-        Versions.line(app: appVersion, zone: zoneVersion, running: status?.daemon.running == true ? status?.daemon.version : nil)
+        Versions.line(
+            app: appVersion, zone: zoneVersion,
+            running: status?.daemon.running == true ? status?.daemon.version : nil,
+            build: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
+        )
     }
 
     // MARK: Starting up

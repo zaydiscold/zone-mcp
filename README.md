@@ -79,7 +79,7 @@ irm https://raw.githubusercontent.com/zaydiscold/zone-mcp/main/install.ps1 | iex
 ```
 
 <!-- mac-app -->
-**Mac menu bar app.** Download [Zone.dmg](https://github.com/zaydiscold/zone-mcp/releases/download/v0.1.4/Zone.dmg), drag Zone to Applications, and open it. The app includes `zone` and walks you through pairing your phone. The disk image comes with release 0.1.4: if the link says Not Found, that release is not published yet, so use the command line below or build the app from [mac/](mac/README.md).
+**Mac menu bar app.** Download [Zone.dmg](https://github.com/zaydiscold/zone-mcp/releases/latest/download/Zone.dmg), drag Zone to Applications, and open it. The app includes `zone` and walks you through pairing your phone. Already paired? Open Zone to use your existing library.
 <!-- /mac-app -->
 
 The script downloads the latest [release](https://github.com/zaydiscold/zone-mcp/releases) for your
@@ -143,7 +143,7 @@ After an update, the new version is the one that runs:
 - `zone status` and `zone doctor` name the version that is running whenever it is not the one on
   disk.
 
-The 0.1.4 Mac app, disk image, and standalone command-line program are signed with
+The 0.1.5 Mac app, disk image, and standalone command-line program are signed with
 Developer ID and notarized by Apple. Gatekeeper checks the standalone program online on first launch.
 
 ### Versions
@@ -154,8 +154,8 @@ published release, which can be behind this README: the README describes `main`.
 | Version | What it added |
 | --- | --- |
 | 0.1.3 | Link, Flash in black and white and in color, the backup folder, clips, the history page, and six MCP tools (no `get_meeting`). |
-| 0.1.4 | MCP prompts and resources, `zone prompts`, the agents switch (`zone agents`), `zone mcp config`, the Windows tray and ARM64 build, Raycast, the Mac disk image. |
-| After 0.1.4 (on `main`, in the next release) | `get_meeting`, the built-in skill, meetings found by the time they cover, cards that say who spoke, the phone's list of the notes and meetings it still has (so a computer drops what was deleted while it was away), and a Flash that never puts an older version back over a newer one. |
+| 0.1.4 (preview) | MCP prompts and resources, `zone prompts`, the agents switch (`zone agents`), `zone mcp config`, the Windows tray and ARM64 build, Raycast, the Mac disk image. |
+| [0.1.5](CHANGELOG.md) | Includes the preview. Click a transcript line to play a meeting, resume interrupted transfers, search by speaker and time with `get_meeting`, and read surrounding lines. Older offline copies no longer overwrite newer changes. |
 
 An iPhone on Zone 1.0.7 works with every one of them: a zone ignores what a newer phone sends that
 it does not know. What an older zone lacks is in the right-hand column. To run what is on `main`
@@ -236,7 +236,7 @@ zone resync             # ask the phone to send everything again at its next syn
 
 **What reaches this computer** is text: dictations as they were written into the field, voice
 notes, finished meeting transcripts with the speakers' names and the time of each line, and clips.
-**Audio stays on the phone unless you ask for it.** A computer that can keep recordings gets a
+**Audio stays on the phone unless you ask for it.** With Zone 1.0.11 or later on iPhone, sync once over Link. A computer that can keep recordings gets a
 third switch on the phone, Send meeting recordings, which is off until you turn it on. With it on,
 the phone also sends this computer a compressed copy of the audio of each finished meeting (about
 11 MB an hour), earlier meetings included, over the same encrypted connection. The meeting's page
@@ -789,10 +789,20 @@ reads or returns audio.
 | `list_items(when?, start?, end?, kinds?, sources?, order?, limit?, cursor?, unprocessed_only?, include_text?, timezone?)` | Cards for a time window (id, kind, source, local time with weekday, duration, words, processed flag; a meeting also has its title, when it ended and who spoke), with full text when the page's text fits in about 12,000 characters (`include_text`: `auto`, `full`, `preview`; meetings stay previews unless asked), the total, counts by kind, the window it read, and a cursor for the next page. 50 cards a page, 200 at most. |
 | `search_items(query, when?, start?, end?, kinds?, sources?, limit?, cursor?, timezone?)` | Search that copes with speech: other word forms, close spellings and any-word matches, each hit marked `all words`, `close spelling` or `any word`, with a snippet, best match first. One hit per item. 20 hits a page, 100 at most. |
 | `get_items(ids, max_chars?, offset?, timezone?)` | Full text of up to 50 items: 20,000 characters an item unless `max_chars` says otherwise, at most 100,000 a call, with `truncated` and `next_offset`. |
-| `get_meeting(id, speaker?, from?, to?, query?, limit?, cursor?, timezone?)` | One meeting as turns with their time in the recording, a speaker list with talking time, and filters by person, stretch or words. Pages by turn with `next_cursor`: 40 turns a page, 200 at most. Not offered to a client whose view leaves meetings out. |
+| `get_meeting(id, speaker?, from?, to?, query?, lines?, context?, limit?, cursor?, timezone?)` | One meeting as turns with their time in the recording, a speaker list with talking time, and filters by person, stretch or words. Pages by turn with `next_cursor`: 40 turns a page, 200 at most. Not offered to a client whose view leaves meetings out. |
 | `library_stats(when?, start?, end?, group_by?, kinds?, sources?, timezone?)` | Counts, words and recorded seconds by local day, kind or source. Numbers only, never text. |
 | `sync_status()` | The computer's current local time, weekday and time zone, whether zone is running, paired phones and when each last synced, last delivery per carrier, counts. Not needed before the others. While agent access is off it is the one tool on offer, and says so. |
 | `mark_processed(ids, processed?)` | The only write. Sets or clears a flag (Done on the page) on up to 500 items so an agent can work through them once. It never changes an item's text and nothing goes back to the phone. Hidden by `--read-only`. |
+
+To find the exact point in a long answer, call `get_meeting` with the meeting's `id`,
+`"query": "deadline"`, `"lines": true` and `"context": 1`. This returns the original lines with
+one on either side. The matching lines have `"match": true`. Neighbors can be from another
+speaker. Context accepts 0 to 5, stays inside the time filter and shares overlapping results.
+When the phone supplied timing, `start_s` and `end_s` are seconds into the recording.
+
+Pass `next_cursor` back as `cursor` with the same options while `more` is true. A single turn
+longer than 24,000 characters can span pages. Join the `continued` text to the previous `cut`
+piece without adding spaces. The tool returns text and timing only.
 
 `when` takes the window in words, in the computer's time zone (or `timezone`): `Wednesday 12pm to
 5pm`, `yesterday afternoon`, `this morning`, `last week`, `3 days ago`, `Monday to Wednesday`,
@@ -956,8 +966,9 @@ entry points at a `zone` that has moved, `zone mcp install <client>` rewrites it
 `zone mcp status` says what each client sees, and `zone mcp install <client> --kinds all` widens
 it. A read-only registration has no `mark_processed`: `--read-write` gives it back.
 
-**My agent has no `get_meeting`, prompts or skill.** The zone you have is older than this README:
-see [Versions](#versions).
+**I can't see `get_meeting`.** Check that `zone --version` shows 0.1.5 or later, then
+reconnect the client so it starts the updated program. Check that agent access is on
+and the client's view includes meetings. See [Updating](#updating).
 
 **The backup folder is set but nothing is imported (macOS).** macOS asks once whether zone may
 read the folder, and zone waits for the answer. Allow it in System Settings > Privacy & Security >

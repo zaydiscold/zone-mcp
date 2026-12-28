@@ -222,7 +222,7 @@ and Login Items from `SMAppService`.
 
 ## Install
 
-1. Download [Zone.dmg](https://github.com/zaydiscold/zone-mcp/releases/download/v0.1.4/Zone.dmg), open it, and drag Zone to Applications.
+1. Download [Zone.dmg](https://github.com/zaydiscold/zone-mcp/releases/latest/download/Zone.dmg), open it, and drag Zone to Applications.
 2. Open Zone on your Mac and choose **Pair a phone**.
 3. On your iPhone, open Zone's **Settings > Computers (Beta) > Pair a computer** and scan the code.
 

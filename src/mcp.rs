@@ -108,7 +108,7 @@ fn skill_workflows_markdown(access: &Access) -> String {
          - `list_items`: 50 cards a page (up to 200). Pass `next_cursor` back as `cursor` with the same arguments.\n\
          - `search_items`: 20 hits a page (up to 100), same cursor rule.\n\
          - `get_items`: up to 50 ids, 20,000 characters an item unless `max_chars` says more, 100,000 a call. A cut item gives `next_offset`.\n\
-         - `get_meeting`: 40 turns a page (up to 200), about 24,000 characters a call.\n\
+         - `get_meeting`: 40 turns a page (up to 200), up to 24,000 transcript characters a call. Pass `next_cursor` unchanged with the same filters. Join a `continued` piece directly to the previous `cut` piece.\n\
          - A resource is cut at 50,000 characters and says so.\n",
         if access.read_only {
             "This connection is read-only: report the covered note ids without calling `mark_processed`."
@@ -131,6 +131,7 @@ fn skill_meetings_markdown() -> String {
          - **The last meeting:** `list_items` with `kinds: [\"meeting\"]`, `limit: 1`, then `get_meeting` with its `id`. Follow `next_cursor` until `more` is false.\n\
          - **What one person said:** `get_meeting` with `speaker` set to a name from the `speakers` list. Add `query` to keep only the turns with certain words.\n\
          - **What was said about something:** `get_meeting` with `query`. It matches the letters as written, so try the stem (\"deadlin\") or another spelling when a name was misheard.\n\
+         - **Find a moment to replay.** Set `lines` to true with `query` for the original line times. Add `context` from 1 to 5 to read the surrounding dialogue. Quote the entries with `match` true as hits. Use `start_s` when available.\n\
          - **A stretch of it:** `get_meeting` with `from` and `to` as positions in the recording (\"15:00\", \"1:02:30\"), not times of day.\n\
          - **The meeting at a time:** `list_items` with `kinds: [\"meeting\"]` and `when`. A window finds a meeting that was under way during it, and a single moment (\"yesterday 2pm\") finds the one running then. Cards say when each ended and who spoke.\n\
          - **Action items for a day:** `list_items` with `kinds: [\"meeting\"]` and `when: \"today\"`, then `get_meeting` on each. Give every action an owner from the speaker names, and say when the owner is a guess.\n\

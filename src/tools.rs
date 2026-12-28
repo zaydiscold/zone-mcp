@@ -250,7 +250,7 @@ pub fn definitions(access: &Access) -> Vec<ToolDef> {
         ToolDef {
             name: "get_meeting",
             title: "Read a meeting by turn",
-            description: format!("Read one meeting transcript (id from list_items or search_items with kinds [\"meeting\"]) as turns: who spoke, when it began in the recording (mm:ss), the words. Use it for any question about one meeting: a summary, what one person said, what was said about something, what happened at a point in it. Examples: {{\"id\": \"<meeting id>\"}} reads from the top; {{\"id\": \"<meeting id>\", \"speaker\": \"Ada\", \"query\": \"deadline\"}} returns Ada's turns that mention the deadline; {{\"id\": \"<meeting id>\", \"from\": \"15:00\", \"to\": \"20:00\"}} returns five minutes of it. Returns the title, when it started and ended, a speaker list with each person's turns, talking time and share (over the whole meeting, whatever the filters), and up to `limit` turns ({DEFAULT_MEETING_TURNS} unless you say, at most {MAX_MEETING_TURNS}, and about {MAX_MEETING_CHARS} characters a call) with next_cursor for the rest. speaker, from, to and query narrow it together. from and to are positions in the recording, not times of day. query matches the letters as written in a turn, with no word forms or close spellings (search_items has those, across the library). Not for finding which meeting (list_items with kinds [\"meeting\"] and when, or search_items) and not for other kinds (get_items). \"Me\" is the phone's owner, \"Speaker 2\" is a voice nobody named, and a turn with no speaker is listed as Unlabeled. A meeting read from an old backup can have no times, and then from and to are refused. There is no audio, and nothing says when part of a meeting was not recorded. {MEETING_CAUTION}"),
+            description: format!("Read one meeting transcript (id from list_items or search_items with kinds [\"meeting\"]) as turns: who spoke, when it began in the recording (mm:ss), the words. Use it for any question about one meeting: a summary, what one person said, what was said about something, what happened at a point in it. Examples: {{\"id\": \"<meeting id>\"}} reads from the top; {{\"id\": \"<meeting id>\", \"speaker\": \"Ada\", \"query\": \"deadline\"}} returns Ada's turns that mention the deadline; {{\"id\": \"<meeting id>\", \"from\": \"15:00\", \"to\": \"20:00\"}} returns five minutes of it. Returns the title, when it started and ended, a speaker list with each person's turns, talking time and share (over the whole meeting, whatever the filters), and up to `limit` turns ({DEFAULT_MEETING_TURNS} unless you say, at most {MAX_MEETING_TURNS}, and about {MAX_MEETING_CHARS} characters a call) with next_cursor for the rest. speaker, from, to and query narrow it together. from and to are positions in the recording, not times of day. query matches the letters as written in a turn, with no word forms or close spellings (search_items has those, across the library). Not for finding which meeting (list_items with kinds [\"meeting\"] and when, or search_items) and not for other kinds (get_items). \"Me\" is the phone's owner, \"Speaker 2\" is a voice nobody named, and a turn with no speaker is listed as Unlabeled. A meeting read from an old backup can have no times, and then from and to are refused. For precise quotes use lines=true and context=1. Adjacent results have match=false. Join cut text to the next page’s continued text with the same n. This tool returns text only. {MEETING_CAUTION}"),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -259,6 +259,8 @@ pub fn definitions(access: &Access) -> Vec<ToolDef> {
                     "from": { "type": "string", "description": "Only turns that reach past this point of the recording: seconds (\"930\") or a clock position (\"15:30\", \"1:02:05\")." },
                     "to": { "type": "string", "description": "Only turns that begin before this point of the recording, written like from." },
                     "query": { "type": "string", "description": "Only turns that contain every one of these words, any capitals. The letters must be in the turn as written: \"ship\" finds \"shipping\", \"shipped\" does not find \"ship\"." },
+                    "lines": { "type": "boolean", "default": false, "description": "Keep each transcript line separate for precise timing, especially in lectures. The default joins consecutive lines by a speaker." },
+                    "context": { "type": "integer", "minimum": 0, "maximum": 5, "default": 0, "description": "Include this many neighboring turns or lines on either side of each hit, even from other speakers. Time bounds still apply. Only direct hits have match=true." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": MAX_MEETING_TURNS, "default": DEFAULT_MEETING_TURNS, "description": "Most turns to return." },
                     "cursor": { "type": "string", "description": "next_cursor from the previous call, for the turns after it. Keep the other arguments the same." },
                     "timezone": { "type": "string", "description": "IANA time zone for showing times. Defaults to the computer's time zone." }
@@ -874,21 +876,40 @@ fn get_items(db: &mut Db, args: &Map<String, Value>, scope: &Scope) -> Result<Va
 
 /// A point in a recording: seconds ("930", "930.5") or a clock position ("15:30", "1:02:05").
 fn recording_position(text: &str, key: &str) -> Result<f64> {
-    let trimmed = text.trim();
-    let parts: Vec<&str> = trimmed.split(':').collect();
     let bad = || anyhow!("{key} \"{text}\" is not a point in the recording. Send seconds (\"930\") or a clock position (\"15:30\", \"1:02:05\").");
-    let seconds = match parts.as_slice() {
-        [seconds] => seconds.parse::<f64>().map_err(|_| bad())?,
-        [minutes, seconds] => minutes.parse::<u32>().map_err(|_| bad())? as f64 * 60.0 + seconds.parse::<f64>().map_err(|_| bad())?,
-        [hours, minutes, seconds] => {
-            hours.parse::<u32>().map_err(|_| bad())? as f64 * 3600.0 + minutes.parse::<u32>().map_err(|_| bad())? as f64 * 60.0 + seconds.parse::<f64>().map_err(|_| bad())?
-        }
-        _ => return Err(bad()),
-    };
-    if !seconds.is_finite() || seconds < 0.0 {
+    let parts: Vec<&str> = text.trim().split(':').collect();
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let whole = |s: &str| s.parse::<u32>().ok().filter(|_| digits(s)).ok_or_else(bad);
+    let seconds = parts.last().copied().ok_or_else(bad)?;
+    let (integer, fraction) = seconds.split_once('.').unwrap_or((seconds, "0"));
+    if !digits(integer) || !digits(fraction) {
         return Err(bad());
     }
-    Ok(seconds)
+    let seconds = seconds.parse::<f64>().map_err(|_| bad())?;
+    if !seconds.is_finite() || (parts.len() > 1 && seconds >= 60.0) {
+        return Err(bad());
+    }
+    match parts.as_slice() {
+        [_] => Ok(seconds),
+        [minutes, _] => Ok(f64::from(whole(minutes)?) * 60.0 + seconds),
+        [hours, minutes, _] => {
+            let minutes = whole(minutes)?;
+            if minutes >= 60 {
+                return Err(bad());
+            }
+            Ok(f64::from(whole(hours)?) * 3600.0 + f64::from(minutes) * 60.0 + seconds)
+        }
+        _ => Err(bad()),
+    }
+}
+
+/// Existing cursors count whole results. A second field resumes an oversized turn
+/// at a UTF-8 boundary without rescanning a lecture from its first character.
+fn meeting_cursor(cursor: Option<String>) -> Result<(usize, usize)> {
+    let Some(value) = cursor else { return Ok((0, 0)) };
+    let bad = || anyhow!("Invalid meeting cursor. Pass next_cursor from the previous get_meeting call with the same filters.");
+    let (index, offset) = value.split_once(':').unwrap_or((&value, "0"));
+    Ok((index.parse().map_err(|_| bad())?, offset.parse().map_err(|_| bad())?))
 }
 
 /// One meeting as turns, with who spoke how much, narrowed by speaker, stretch or words.
@@ -905,10 +926,12 @@ fn get_meeting(db: &mut Db, args: &Map<String, Value>, scope: &Scope) -> Result<
     {
         bail!("from ({}) is not before to ({})", crate::export::stamp(from), crate::export::stamp(to));
     }
-    let cursor = match opt_string(args, "cursor")? {
-        Some(text) => text.parse::<usize>().map_err(|_| anyhow!("cursor \"{text}\" is not one this tool gave. Pass next_cursor from the previous get_meeting call, or leave it out to start from the first turn."))?,
-        None => 0,
-    };
+    let (cursor, offset) = meeting_cursor(opt_string(args, "cursor")?)?;
+    let lines = opt_bool(args, "lines")?.unwrap_or(false);
+    let context = opt_usize(args, "context")?.unwrap_or(0);
+    if context > 5 {
+        bail!("context must be between 0 and 5");
+    }
     // An item outside this server's view answers exactly like one that does not exist.
     let row = match db.get(&id)? {
         Some(row) if !row.deleted && scope.allows(&row.kind, row.source.as_deref()) => row,
@@ -917,15 +940,12 @@ fn get_meeting(db: &mut Db, args: &Map<String, Value>, scope: &Scope) -> Result<
     if row.kind != "meeting" {
         bail!("\"{id}\" is a {}, not a meeting. Read it with get_items.", row.kind);
     }
-    let turns = crate::export::turns(&row);
+    let turns = crate::export::transcript(&row, lines);
     // Who spoke how much, over the whole meeting whatever the filters.
     let mut speakers: Vec<(String, f64, usize)> = Vec::new();
     for turn in &turns {
         let name = turn.speaker.clone().unwrap_or_else(|| "Unlabeled".to_string());
-        let talk = match (turn.start, turn.end) {
-            (Some(start), Some(end)) if end > start => end - start,
-            _ => 0.0,
-        };
+        let talk = turn.speech_s;
         match speakers.iter_mut().find(|(known, _, _)| *known == name) {
             Some(entry) => {
                 entry.1 += talk;
@@ -947,44 +967,79 @@ fn get_meeting(db: &mut Db, args: &Map<String, Value>, scope: &Scope) -> Result<
     if (from.is_some() || to.is_some()) && !timed {
         bail!("this meeting has no times on its lines (it came from a backup made before they were kept), so from and to cannot narrow it. Use speaker or query, or read it whole.");
     }
-    let matched: Vec<(usize, &crate::export::Turn)> = turns
-        .iter()
-        .enumerate()
-        .filter(|(_, turn)| match &speaker {
-            Some(wanted) => turn.speaker.as_deref().unwrap_or("Unlabeled").to_lowercase() == *wanted,
-            None => true,
-        })
-        .filter(|(_, turn)| {
-            let start = turn.start.unwrap_or(0.0);
-            let end = turn.end.unwrap_or(start).max(start);
-            from.is_none_or(|from| end > from || start >= from) && to.is_none_or(|to| start < to)
-        })
-        .filter(|(_, turn)| {
+    let in_window = |turn: &crate::export::Turn| match turn.start {
+        Some(start) => from.is_none_or(|at| start >= at || turn.end.is_some_and(|end| end > at))
+            && to.is_none_or(|at| start < at),
+        None => from.is_none() && to.is_none(),
+    };
+    let mut hits = vec![false; turns.len()];
+    let mut include = vec![false; turns.len()];
+    let mut matched = 0;
+    for (i, turn) in turns.iter().enumerate() {
+        if !in_window(turn) || speaker.as_ref().is_some_and(|s| turn.speaker.as_deref().unwrap_or("Unlabeled").to_lowercase() != *s) {
+            continue;
+        }
+        if !words.is_empty() {
             let text = turn.text.to_lowercase();
-            words.iter().all(|word| text.contains(word.as_str()))
-        })
-        .collect();
+            if !words.iter().all(|word| text.contains(word)) {
+                continue;
+            }
+        }
+        hits[i] = true;
+        matched += 1;
+        include[i.saturating_sub(context)..(i + context + 1).min(turns.len())].fill(true);
+    }
+    // Nearby hits share their neighbors. Apply time bounds to the neighbors too.
+    let selected: Vec<_> = turns.iter().enumerate().filter(|(i, turn)| include[*i] && in_window(turn)).collect();
+    if (cursor != 0 || offset != 0) && cursor >= selected.len() {
+        bail!("The meeting cursor is past the last result. Start again without a cursor.");
+    }
     let mut page = Vec::new();
     let mut chars = 0;
-    for (index, turn) in matched.iter().skip(cursor).take(limit) {
-        let length = turn.text.chars().count();
-        // Always one turn, then as many as fit.
-        if !page.is_empty() && chars + length > MAX_MEETING_CHARS {
+    let mut next = cursor;
+    let mut resume = None;
+    for &(index, turn) in selected.iter().skip(cursor).take(limit) {
+        let start_byte = if page.is_empty() { offset } else { 0 };
+        let Some(text) = turn.text.get(start_byte..).filter(|s| !s.is_empty()) else {
+            bail!("Invalid meeting cursor. Pass next_cursor from the previous get_meeting call.");
+        };
+        let remaining = MAX_MEETING_CHARS - chars;
+        let split = text.char_indices().nth(remaining).map(|(at, _)| at);
+        if split.is_some() && !page.is_empty() {
             break;
         }
-        chars += length;
         let mut entry = Map::new();
         entry.insert("n".into(), json!(index + 1));
         entry.insert("speaker".into(), json!(turn.speaker));
+        if context > 0 {
+            entry.insert("match".into(), json!(hits[index]));
+        }
         if let Some(start) = turn.start {
             entry.insert("at".into(), json!(crate::export::stamp(start)));
-            entry.insert("start_s".into(), json!(round1(start)));
+            entry.insert("start_s".into(), json!(start));
         }
-        entry.insert("text".into(), json!(turn.text));
+        if let Some(end) = turn.end {
+            entry.insert("end_s".into(), json!(end));
+        }
+        if start_byte != 0 {
+            entry.insert("continued".into(), json!(true));
+        }
+        if let Some(at) = split {
+            entry.insert("text".into(), json!(&text[..at]));
+            entry.insert("cut".into(), json!(true));
+            resume = Some(format!("{next}:{}", start_byte + at));
+        } else {
+            entry.insert("text".into(), json!(text));
+            chars += text.chars().count();
+            next += 1;
+        }
         page.push(Value::Object(entry));
+        if resume.is_some() || chars == MAX_MEETING_CHARS {
+            break;
+        }
     }
-    let next = cursor + page.len();
-    let more = next < matched.len();
+    let more = next < selected.len();
+    let next_cursor = more.then(|| resume.unwrap_or_else(|| next.to_string()));
     let mut out = Map::new();
     out.insert("id".into(), json!(row.id));
     out.insert("title".into(), json!(row.title));
@@ -1014,20 +1069,23 @@ fn get_meeting(db: &mut Db, args: &Map<String, Value>, scope: &Scope) -> Result<
             })
             .collect::<Vec<Value>>()),
     );
+    out.insert("unit".into(), json!(if lines { "line" } else { "turn" }));
     out.insert("turns_total".into(), json!(turns.len()));
-    out.insert("matched".into(), json!(matched.len()));
-    out.insert("turns".into(), json!(page));
+    out.insert("matched".into(), json!(matched));
+    out.insert("selected".into(), json!(selected.len()));
+    out.insert("returned".into(), json!(page.len()));
     out.insert("more".into(), json!(more));
-    out.insert("next_cursor".into(), json!(if more { Some(next.to_string()) } else { None }));
+    out.insert("next_cursor".into(), json!(next_cursor));
     let note = if turns.is_empty() {
         Some("This meeting has no transcript on this computer: it may still be transcribing on the phone, or nothing was said.".to_string())
-    } else if matched.is_empty() {
+    } else if matched == 0 {
         Some(format!("No turn matches. The meeting has {} turns; drop speaker, from, to or query to read them.", turns.len()))
     } else if more {
-        Some(format!("Turns {} to {} of {} that match. Call get_meeting again with cursor set to next_cursor (keep the other arguments) for the rest.", cursor + 1, next, matched.len()))
+        Some(format!("Results {} to {} of {} including context. Call get_meeting again with next_cursor as cursor and the same filters. A cut entry continues on the next page.", cursor + 1, cursor + page.len(), selected.len()))
     } else {
         None
     };
+    out.insert("turns".into(), Value::Array(page));
     if let Some(note) = note {
         out.insert("note".into(), json!(note));
     }
@@ -1468,6 +1526,83 @@ mod tests {
         assert!(backwards.contains("not before"), "{backwards}");
         let nonsense = call(&mut db, "get_meeting", &by(json!({ "from": "soon" })), true).unwrap_err().to_string();
         assert!(nonsense.contains("15:30"), "{nonsense}");
+    }
+
+    #[test]
+    fn meeting_context_is_deduplicated_and_never_leaves_the_time_window() {
+        let mut db = meeting_library();
+        let out = call(&mut db, "get_meeting", &args(json!({"id":"M-PLAN", "query":"budget", "context":1, "to":"15:00"})), true).unwrap();
+        assert_eq!(out["matched"], 2);
+        assert_eq!(turn_numbers(&out), vec![1, 2, 3]);
+        let flags: Vec<_> = out["turns"].as_array().unwrap().iter().map(|v| v["match"].as_bool().unwrap()).collect();
+        assert_eq!(flags, [true, false, true]);
+        let mut by_page = args(json!({"id":"M-PLAN", "query":"budget", "context":1, "to":"15:00", "limit":1}));
+        for n in 1..=3 {
+            let page = call(&mut db, "get_meeting", &by_page, true).unwrap();
+            assert_eq!(turn_numbers(&page), vec![n]);
+            assert_eq!(page["selected"], 3);
+            assert_eq!(page["more"], n < 3);
+            by_page.insert("cursor".into(), page["next_cursor"].clone());
+        }
+        let empty = call(&mut db, "get_meeting", &args(json!({"id":"M-PLAN", "query":"absent", "context":3})), true).unwrap();
+        assert_eq!(turn_numbers(&empty), Vec::<u64>::new());
+        assert!(call(&mut db, "get_meeting", &args(json!({"id":"M-PLAN","context":6})), true).is_err());
+    }
+
+    #[test]
+    fn meeting_lines_take_you_to_the_right_sentence_inside_a_turn() {
+        let mut db = meeting_library();
+        let out = call(&mut db, "get_meeting", &args(json!({"id":"M-PLAN", "lines":true, "speaker":"Ada", "query":"tenth"})), true).unwrap();
+        assert_eq!(turn_numbers(&out), vec![2]);
+        assert_eq!(out["turns"][0]["start_s"], 10.0);
+        assert_eq!(out["turns"][0]["end_s"], 30.0);
+        assert_eq!(out["turns"][0]["text"], "It is over by a tenth.");
+        assert_eq!(out["unit"], "line");
+    }
+
+    #[test]
+    fn meeting_clock_rejects_impossible_positions() {
+        for bad in ["1:60", "1:60:00", "2:-03", "1:2e1", "1:NaN", "1:", "-3", "infinity"] {
+            assert!(super::recording_position(bad, "to").is_err(), "{bad}");
+        }
+        for (s, time) in [("61:04.25",3664.25), ("01:01:04.25",3664.25), ("60",60.0)] {
+            assert_eq!(super::recording_position(s, "from").unwrap(), time);
+        }
+    }
+
+    #[test]
+    fn meeting_pages_do_not_drop_or_repeat_text_inside_one_long_turn() {
+        let mut db = meeting_library();
+        let text = "go 🌍 café 東京 ".repeat(4700);
+        let lecture = make("LONG", "meeting", None, "2026-11-12T10:00:00Z", &format!("Ada: {text}\nMe: done"));
+        db.apply_items(&[lecture], &Delivery { carrier: Carrier::Link, device_id: None, received_at: 1.0 }).unwrap();
+        let mut sent = args(json!({"id":"LONG"}));
+        let mut reconstructed = String::new();
+        let mut tail = 0;
+        for _ in 0..5 {
+            let page = call(&mut db, "get_meeting", &sent, true).unwrap();
+            let mut chars = 0;
+            for turn in page["turns"].as_array().unwrap() {
+                let piece = turn["text"].as_str().unwrap();
+                chars += piece.chars().count();
+                if turn["n"] == 1 {
+                    assert_eq!(turn["continued"].as_bool().unwrap_or(false), !reconstructed.is_empty());
+                    reconstructed.push_str(piece);
+                } else {
+                    assert_eq!(piece, "done");
+                    tail += 1;
+                }
+            }
+            assert!((1..=super::MAX_MEETING_CHARS).contains(&chars));
+            if page["more"] == false { break; }
+            sent.insert("cursor".into(), page["next_cursor"].clone());
+        }
+        assert!(reconstructed == text.trim_end());
+        assert_eq!(tail, 1);
+        for bad in ["0:4", "0:999999999", "999999999", "1:99:0"] {
+            sent.insert("cursor".into(), json!(bad));
+            assert!(call(&mut db, "get_meeting", &sent, true).is_err());
+        }
     }
 
     #[test]

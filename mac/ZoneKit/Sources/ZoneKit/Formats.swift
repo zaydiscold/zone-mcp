@@ -88,8 +88,9 @@ public enum Versions {
     /// `running` is the version of the zone that is running, when zone says (0.1.4 and
     /// later do). A login item can run another copy than the app's, and after an update the
     /// one running can be the one from before: then it is named too.
-    public static func line(app: String, zone: String?, running: String? = nil) -> String {
+    public static func line(app: String, zone: String?, running: String? = nil, build: String? = nil) -> String {
         var line = "Zone \(plain(app))"
+        if let build, !build.isEmpty { line = "Version \(plain(app)) (Build \(build))" }
         if let zone, parts(zone) != parts(app) { line += ", with zone \(plain(zone)) inside" }
         if let running, !parts(running).isEmpty, parts(running) != parts(zone ?? app) { line += ". Running: zone \(plain(running))" }
         return line

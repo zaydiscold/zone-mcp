@@ -454,6 +454,8 @@ final class StateTests: XCTestCase {
 
     func testTheVersionIsSaidOnce() {
         XCTAssertEqual(Versions.line(app: "0.1.2", zone: "0.1.2"), "Zone 0.1.2")
+        XCTAssertEqual(Versions.line(app: "0.1.5", zone: "0.1.5", build: "1"), "Version 0.1.5 (Build 1)")
+        XCTAssertEqual(Versions.line(app: "0.1.5", zone: "0.1.5", running: "0.1.3", build: "1"), "Version 0.1.5 (Build 1). Running: zone 0.1.3")
         XCTAssertEqual(Versions.line(app: "0.1.2", zone: nil), "Zone 0.1.2")
         XCTAssertEqual(Versions.line(app: "0.1.2", zone: "0.1.3"), "Zone 0.1.2, with zone 0.1.3 inside")
         // The zone that is running is named when it is another version than the app's copy:

@@ -2,3 +2,5 @@ target/
 
 # TLA+ runner dependencies
 scripts/tla/node_modules/
+
+.DS_Store
