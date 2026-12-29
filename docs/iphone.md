@@ -23,6 +23,7 @@ network: a phone that scanned the code while offline completes the pairing with 
 
 ```sh
 zone devices            # paired phones and when each last synced
+zone name "Work laptop" # what this computer is called on the phone, no new pairing needed
 zone unpair "My iPhone" # forget one (its items stay)
 zone resync             # ask the phone to send everything again at its next sync
 ```

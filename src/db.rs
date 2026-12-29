@@ -807,6 +807,22 @@ impl Db {
         Ok(())
     }
 
+    /// What this computer is called in Zone: the name chosen here, else `otherwise` (its own).
+    pub fn computer_name_or(&self, otherwise: &str) -> String {
+        self.meta_get(SETTING_COMPUTER_NAME).ok().flatten().unwrap_or_else(|| otherwise.to_string())
+    }
+
+    /// Chooses what this computer is called in Zone, on one line and of a length a phone shows
+    /// whole. Nothing left of it goes back to the computer's own name.
+    pub fn set_computer_name(&self, name: Option<&str>) -> Result<()> {
+        let plain: String = name.unwrap_or_default().chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+        let name: String = plain.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(60).collect();
+        match name.trim() {
+            "" => self.meta_delete(SETTING_COMPUTER_NAME),
+            name => self.meta_set(SETTING_COMPUTER_NAME, name),
+        }
+    }
+
     pub fn meta_delete(&self, key: &str) -> Result<()> {
         self.writer()?.execute("DELETE FROM meta WHERE key = ?1", params![key])?;
         Ok(())
@@ -2452,6 +2468,9 @@ fn filter_sql(filter: &Filter) -> (String, Vec<Sql>) {
     (clause, args)
 }
 
+/// The name chosen for this computer (`zone name`, the page's Settings).
+const SETTING_COMPUTER_NAME: &str = "computer_name";
+
 /// True for the recording behind a voice note that is itself in the library (see
 /// [`Filter::fold_note_recordings`]). The note is saved when the recording ends, so it is
 /// looked for from just before the recording began until two minutes after it ended.
@@ -3696,6 +3715,21 @@ mod tests {
         // The page and the command line widen only when nothing has every word.
         assert_eq!(db.search("dentist tuesday", &all, None, 10).unwrap().total, 1);
         assert!(db.search("dentist appointment tuesday", &all, None, 10).unwrap().broadened);
+    }
+
+    #[test]
+    fn a_computer_can_be_given_a_name() {
+        let db = Db::open_in_memory().unwrap();
+        assert_eq!(db.computer_name_or("LT00417"), "LT00417");
+        db.set_computer_name(Some("  Work\n laptop ")).unwrap();
+        assert_eq!(db.computer_name_or("LT00417"), "Work laptop");
+        db.set_computer_name(Some(&"x".repeat(200))).unwrap();
+        assert_eq!(db.computer_name_or("").len(), 60);
+        for nothing in [Some(" \n"), None] {
+            db.set_computer_name(Some("Studio")).unwrap();
+            db.set_computer_name(nothing).unwrap();
+            assert_eq!(db.computer_name_or("LT00417"), "LT00417");
+        }
     }
 
     #[test]

@@ -1588,6 +1588,18 @@ pre.preview { margin: 0; height: 240px; overflow: auto; padding: 12px 14px; bord
       st.phones.length ? st.phones.map((p) => h("div", { class: "line" }, h("div", { class: "l" }, phoneLine(p, false), h("small", null, [p.app ? "Zone " + p.app : null, p.last_path ? p.last_path + " connection" : null, "paired " + ago(p.paired_age_s)].filter(Boolean).join(" · "))))) : h("div", { class: "line" }, h("div", { class: "l" }, "No phone is paired yet.")),
       h("div", { class: "line" }, h("div", { class: "l" }, h("small", null, "Unpairing never removes what a phone already sent.")), pairButton(st.phones.length ? "Pair another phone" : "Pair a phone")));
 
+    const nameLine = h("div", { class: "line" });
+    const showName = () => nameLine.replaceChildren(h("div", { class: "l" }, set.computer.name, set.computer.name === set.computer.own_name ? null : h("small", null, "Its own name is " + set.computer.own_name)),
+      btn("button", "Rename", () => {
+        const input = h("input", { class: "name", value: set.computer.name, "aria-label": "Name for this computer", maxlength: "60", placeholder: set.computer.own_name });
+        const save = () => change({ computer_name: input.value.trim() === set.computer.own_name ? "" : input.value });
+        input.addEventListener("keydown", (event) => { event.stopPropagation(); if (event.key === "Enter") save(); if (event.key === "Escape") showName(); });
+        nameLine.replaceChildren(input, btn("button primary", "Save", save), btn("button", "Cancel", showName));
+        input.focus(); input.select();
+      }));
+    showName();
+    const computer = h("section", { class: "box" }, h("h2", null, "This computer"), h("p", null, "What your iPhone calls it. A new name shows there after the next sync."), nameLine);
+
     const clip = set.clipboard;
     const clipboard = h("section", { class: "box" }, h("h2", null, "Clipboard"), h("p", null, "Text you send from Zone on your iPhone can go straight onto this computer's clipboard as it arrives. Only a clip sent in the last " + Math.round(clip.max_age_s / 60) + " minutes, over the network; older ones are kept and left alone."),
       h("div", { class: "line" }, h("div", { class: "l" }, clip.enabled ? "On" : "Off", h("small", null, clip.available ? "Uses " + clip.tool + "." : clip.fix || "No clipboard tool was found on this computer.")),
@@ -1641,7 +1653,7 @@ pre.preview { margin: 0; height: 240px; overflow: auto; padding: 12px 14px; bord
       }
     }).catch(() => { versionLine.textContent = "Could not check"; });
 
-    return h("div", null, h("div", { class: "vhead" }, h("h1", null, "Settings")), h("div", { class: "grid2" }, appearance, phones, clipboard, backup, agentsBox, askBox, about, removed));
+    return h("div", null, h("div", { class: "vhead" }, h("h1", null, "Settings")), h("div", { class: "grid2" }, appearance, computer, phones, clipboard, backup, agentsBox, askBox, about, removed));
   };
 
   // ---------------------------------------------------------------- export

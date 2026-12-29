@@ -4550,6 +4550,7 @@ dependencies = [
  "jiff",
  "libc",
  "miniz_oxide 0.8.9",
+ "objc2-system-configuration",
  "png",
  "qrcode",
  "rmcp",

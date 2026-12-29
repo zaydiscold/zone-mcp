@@ -1082,14 +1082,14 @@ fn settings(db: &mut Db, state: &WebState) -> Result<Value> {
             "library": paths::database(&dir).to_string_lossy(),
             "log": paths::log_file(&dir).to_string_lossy(),
         },
-        "computer": { "name": state.computer_name, "version": env!("CARGO_PKG_VERSION"), "zone": exe.map(|p| p.to_string_lossy().to_string()) },
+        "computer": { "name": db.computer_name_or(&state.computer_name), "own_name": state.computer_name, "version": env!("CARGO_PKG_VERSION"), "zone": exe.map(|p| p.to_string_lossy().to_string()) },
         "removed": db.removed_count()?,
     }))
 }
 
-/// Changes what the body names: `appearance`, `accent`, `clipboard`. Answers with the settings.
+/// Changes what the body names: `appearance`, `accent`, `clipboard`, `agents`, `computer_name`. Answers with the settings.
 fn change_settings(db: &mut Db, state: &WebState, body: &Value) -> Result<Value> {
-    let known = ["appearance", "accent", "clipboard", "agents"];
+    let known = ["appearance", "accent", "clipboard", "agents", "computer_name"];
     if let Some(other) = body.as_object().and_then(|o| o.keys().find(|k| !known.contains(&k.as_str()))) {
         bail!("{other} is not a setting this page can change");
     }
@@ -1103,6 +1103,9 @@ fn change_settings(db: &mut Db, state: &WebState, body: &Value) -> Result<Value>
     }
     if let Some(value) = body.get("clipboard") {
         crate::clip::set_enabled(db, value.as_bool().context("clipboard must be true or false")?)?;
+    }
+    if let Some(value) = body.get("computer_name") {
+        db.set_computer_name(Some(value.as_str().context("computer_name must be text")?))?;
     }
     if let Some(value) = body.get("agents") {
         crate::agents::set_enabled(db, value.as_bool().context("agents must be true or false")?, "page")?;
@@ -1265,7 +1268,7 @@ fn status(db: &mut Db, state: &WebState) -> Result<Value> {
     };
     let look = Look::from(db.meta_get(SETTING_APPEARANCE)?, db.meta_get(SETTING_ACCENT)?, &devices);
     Ok(json!({
-        "computer": { "name": state.computer_name, "endpoint_id": state.endpoint_id, "version": env!("CARGO_PKG_VERSION") },
+        "computer": { "name": db.computer_name_or(&state.computer_name), "endpoint_id": state.endpoint_id, "version": env!("CARGO_PKG_VERSION") },
         "relay": { "connected": relay_connected, "url": relay_url },
         "phones": phones,
         "items_without_a_phone": { "none_recorded": from_none, "unpaired": from_unpaired },
@@ -1296,7 +1299,7 @@ fn status(db: &mut Db, state: &WebState) -> Result<Value> {
 
 fn pair(db: &mut Db, state: &WebState) -> Result<Value> {
     let relay = crate::link::custom_relay().ok().flatten().map(|u| u.to_string());
-    let offer = pairing::create_offer(db, &state.endpoint_id, &state.computer_name, relay, "page")?;
+    let offer = pairing::create_offer(db, &state.endpoint_id, &db.computer_name_or(&state.computer_name), relay, "page")?;
     let url = offer.link.to_url();
     Ok(json!({
         "id": offer.id,
@@ -2006,6 +2009,15 @@ mod tests {
         assert_eq!(get_json(&state, "/api/stats?device=bb22")["all"]["items"], 5);
         assert_eq!(get_json(&state, "/api/export?format=jsonl&device=bb22")["items"], 5);
         assert_eq!(route(&with_cookie(head(Method::GET, "/api/items?device=cc33"), &state), &state, "n").status(), StatusCode::BAD_REQUEST);
+
+        // What this computer is called: on the page, and in the codes the page hands out.
+        let own = state.computer_name.clone();
+        assert_eq!(json_body(post_json(&state, "/api/settings", json!({ "computer_name": "Work laptop" })))["computer"]["name"], "Work laptop");
+        assert_eq!(get_json(&state, "/api/status")["computer"]["name"], "Work laptop");
+        let offer = json_body(route(&with_cookie(head(Method::POST, "/api/pair"), &state), &state, "n"));
+        assert_eq!(pairing::PairLink::parse(offer["url"].as_str().unwrap()).unwrap().name, "Work laptop");
+        assert_eq!(json_body(post_json(&state, "/api/settings", json!({ "computer_name": " " })))["computer"]["name"], own.as_str());
+        assert_eq!(post_json(&state, "/api/settings", json!({ "computer_name": 7 })).status(), StatusCode::BAD_REQUEST);
 
         // A name given on this computer, shown on the phone's items; cleared, the phone's own returns.
         let renamed = json_body(post_json(&state, "/api/phone", json!({ "id": "bb22", "nickname": "Work phone" })));

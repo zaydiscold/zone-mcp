@@ -235,29 +235,43 @@ pub fn computer_name() -> String {
             return name.to_string();
         }
     }
-    // On a Mac, the name the person gave it (shown in Finder and AirDrop).
     #[cfg(target_os = "macos")]
-    {
-        let friendly = std::process::Command::new("scutil").args(["--get", "ComputerName"]).output().ok();
-        if let Some(out) = friendly.filter(|out| out.status.success()) {
-            let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !name.is_empty() {
-                return name;
-            }
-        }
+    if let Some(name) = mac_computer_name() {
+        return name;
     }
-    let from_command = crate::background::hide(&mut std::process::Command::new("hostname"))
-        .output()
-        .ok()
-        .filter(|out| out.status.success())
-        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string());
-    let raw = from_command
-        .filter(|name| !name.is_empty())
-        .or_else(|| std::env::var("COMPUTERNAME").ok())
-        .or_else(|| std::env::var("HOSTNAME").ok())
-        .unwrap_or_default();
+    let raw = host_name().filter(|name| !name.is_empty()).or_else(|| std::env::var("HOSTNAME").ok()).unwrap_or_default();
     let short = raw.split('.').next().unwrap_or("").trim();
     if short.is_empty() { "computer".to_string() } else { short.to_string() }
+}
+
+/// The name the person gave this Mac (shown in Finder and AirDrop), asked of the system
+/// directly. It used to be read by running `scutil`, and starting a program on a busy Mac took
+/// most of the time of every `sync_status`.
+#[cfg(target_os = "macos")]
+fn mac_computer_name() -> Option<String> {
+    // SAFETY: no store asks for a temporary one, and the encoding is one nobody asked for.
+    let name = unsafe { objc2_system_configuration::SCDynamicStore::computer_name(None, std::ptr::null_mut()) }?;
+    let name = name.to_string().trim().to_string();
+    (!name.is_empty()).then_some(name)
+}
+
+/// This computer's name on the network.
+#[cfg(unix)]
+fn host_name() -> Option<String> {
+    let mut buffer = [0u8; 256];
+    // SAFETY: the length passed is the buffer's, less the zero that must end the name.
+    let failed = unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len() - 1) } != 0;
+    if failed {
+        return None;
+    }
+    let end = buffer.iter().position(|byte| *byte == 0)?;
+    Some(String::from_utf8_lossy(&buffer[..end]).trim().to_string())
+}
+
+/// Windows gives every program its computer's name.
+#[cfg(not(unix))]
+fn host_name() -> Option<String> {
+    std::env::var("COMPUTERNAME").ok().map(|name| name.trim().to_string())
 }
 
 #[cfg(test)]

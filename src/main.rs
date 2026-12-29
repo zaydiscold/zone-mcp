@@ -198,6 +198,22 @@ enum Command {
         #[command(subcommand)]
         action: Option<ClipAction>,
     },
+    /// See or change what this computer is called on your iPhone
+    #[command(long_about = "What this computer is called on your iPhone, in pairing codes and to AI agents.\n\n  \
+                            zone name                  see it\n  zone name \"Work laptop\"    change it\n  \
+                            zone name --reset          go back to the computer's own name\n\n\
+                            Your iPhone shows the new name after its next sync. Nothing has to be paired again.")]
+    Name {
+        /// The new name
+        #[arg(conflicts_with = "reset")]
+        name: Option<String>,
+        /// Go back to the computer's own name
+        #[arg(long)]
+        reset: bool,
+        /// Print JSON instead of text
+        #[arg(long)]
+        json: bool,
+    },
     /// Put text you send from your iPhone on this computer's clipboard as it arrives: on, off, status
     #[command(long_about = "Whether text you send to this computer from Zone on your iPhone (a clip) goes on this computer's \
                             clipboard as it arrives. Off until you turn it on.\n\n  zone clipboard on\n  zone clipboard off\n  \
@@ -776,6 +792,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 clip::Shown::NotCopied => return Ok(ExitCode::from(1)),
             },
         },
+        Command::Name { name, reset, json } => admin::name(name.as_deref(), reset, json)?,
         Command::Clipboard { action, json } => {
             let action = match action {
                 ClipboardAction::On => clip::Setting::On,

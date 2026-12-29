@@ -1290,7 +1290,7 @@ pub fn sync_status(db: &mut Db, scope: &Scope) -> Result<Value> {
             "rfc3339": clock.rfc3339(now_unix),
         },
         "computer": {
-            "name": paths::computer_name(),
+            "name": db.computer_name_or(&paths::computer_name()),
             "os": std::env::consts::OS,
             "zone_version": env!("CARGO_PKG_VERSION"),
         },

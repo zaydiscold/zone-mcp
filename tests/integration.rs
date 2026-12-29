@@ -269,6 +269,13 @@ fn link_pairing_and_sync_over_iroh() {
     assert_eq!(report["stored"], 100);
     assert_eq!(total_items(&sandbox), 700);
 
+    // A new name for this computer reaches the phone at its next sync, with nothing paired again.
+    assert_eq!(sandbox.json(&["name", "Work laptop", "--json"]), json!({ "name": "Work laptop", "own_name": "Test Computer" }));
+    let report = phone(&sandbox, &["--identity", identity, "--count", "1", "--addr", &addr]);
+    assert_eq!(report["computer"]["name"], "Work laptop", "{report}");
+    assert!(pair_url(&sandbox).contains("&name=Work%20laptop"));
+    assert!(sandbox.ok(&["name", "--reset"]).starts_with("Test Computer\n"));
+
     // Sending the same items again is harmless.
     let report = phone(&sandbox, &["--identity", identity, "--count", "700", "--batch", "500", "--addr", &addr]);
     assert_eq!((report["frames"].as_u64(), report["stored"].as_u64()), (Some(2), Some(700)));

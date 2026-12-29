@@ -37,6 +37,28 @@ fn offer_json(id: &str, status: Option<&crate::db::OfferStatus>, clock: &Clock) 
     })
 }
 
+/// `zone name`: what this computer is called on paired iPhones, in pairing codes and to agents.
+pub fn name(name: Option<&str>, reset: bool, as_json: bool) -> Result<()> {
+    let db = Db::open_default()?;
+    let own = paths::computer_name();
+    let changing = reset || name.is_some();
+    if changing {
+        db.set_computer_name(name)?;
+    }
+    let shown = db.computer_name_or(&own);
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&json!({ "name": shown, "own_name": own }))?);
+        return Ok(());
+    }
+    println!("{shown}");
+    if changing && !db.devices()?.is_empty() {
+        println!("Your iPhone shows it after its next sync.");
+    } else if !changing {
+        println!("Change it with `zone name \"Work laptop\"`.");
+    }
+    Ok(())
+}
+
 /// `zone pair`: a one-use pairing offer, as a link and a QR code. With `wait`, stays until a
 /// phone has used the code or it has run out, and returns false when it ran out.
 pub fn pair(show_qr: Option<bool>, with_relay: bool, as_json: bool, wait: Option<bool>) -> Result<bool> {
@@ -47,7 +69,7 @@ pub fn pair(show_qr: Option<bool>, with_relay: bool, as_json: bool, wait: Option
         );
     };
     let db = Db::open_default()?;
-    let name = paths::computer_name();
+    let name = db.computer_name_or(&paths::computer_name());
     let relay = if with_relay {
         Some(daemon.relay_url.clone().context("the daemon has not connected to a relay yet. Try again in a few seconds, or leave out --relay.")?)
     } else {

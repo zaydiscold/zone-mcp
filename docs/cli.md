@@ -13,6 +13,7 @@ settings](agents-cli.md).
 | `zone clip`, `zone clipboard on` | Text you sent from the phone. |
 | `zone status`, `zone events`, `zone doctor` | How zone is doing, what happened, and how to fix things. |
 | `zone pair`, `zone devices`, `zone unpair`, `zone resync` | Phones. |
+| `zone name "Work laptop"` | What this computer is called on your iPhone. |
 | `zone agents`, `zone prompts`, `zone mcp` | AI agents. See [agents.md](agents.md). |
 | `zone start`, `zone stop`, `zone install`, `zone uninstall`, `zone update` | The program itself. See [install.md](install.md). |
 | `zone import`, `zone backup-folder` | Read a Zone backup once, or keep watching a folder. |
@@ -35,14 +36,16 @@ Output shows local time with the weekday. Add `--json` to any query for scripts.
 ## See what zone is doing
 
 ```sh
-zone events                 # what happened lately, newest last zone events --follow        # and
-keep printing as things happen zone events --since 2h
+zone events                 # what happened lately, newest last
+zone events --follow        # and keep printing as things happen
+zone events --since 2h
 ```
 
 ```
-Sun 2026-11-15 12:00:00  Zone 0.1.1 started Sun 2026-11-15 12:00:41  My iPhone paired by Link Sun
-2026-11-15 12:00:42  My iPhone synced over Link: 600 new (relay then direct, 1.2 s) Sun 2026-11-15
-12:07:15  My iPhone synced over Link: 2 new, 1 deleted (direct, 0.1 s)
+Sun 2026-11-15 12:00:00  Zone 0.1.1 started
+Sun 2026-11-15 12:00:41  My iPhone paired by Link
+Sun 2026-11-15 12:00:42  My iPhone synced over Link: 600 new (relay then direct, 1.2 s)
+Sun 2026-11-15 12:07:15  My iPhone synced over Link: 2 new, 1 deleted (direct, 0.1 s)
 ```
 
 The feed holds names and counts only, never your words. It is kept in the library (the newest
@@ -183,8 +186,8 @@ computer's iroh identity), `web.token` (the web page's key), `zone.log`, `mcp-cl
 AI clients zone registered with, and which you took it out of), `audio/` (meeting recordings a phone
 sent, one `.m4a` per meeting, when you turned that on), and `daemon.json` while zone is running.
 
-Other settings, all optional: `ZONE_PORT` (web page port, default 47813), `ZONE_NAME` (the name
-shown to the phone), `ZONE_RELAY_URL` (use your own iroh relay instead of the public ones; it is
+Other settings, all optional: `ZONE_PORT` (web page port, default 47813), `ZONE_NAME` (this
+computer's own name, when no other was chosen with `zone name`), `ZONE_RELAY_URL` (use your own iroh relay instead of the public ones; it is
 then included in the pairing link), `ZONE_CLIPBOARD_COMMAND` (a command that gets a clip's text on
 its standard input, used instead of the system's clipboard tool), `ZONE_NO_UPDATE_CHECK=1` (never
 ask GitHub whether a newer zone is out), `ZONE_KEEP_AUDIO=0` (this computer keeps no meeting

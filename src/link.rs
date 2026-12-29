@@ -87,6 +87,7 @@ impl Sessions {
 /// Shared by every session.
 pub struct LinkState {
     pub db: Arc<Mutex<Db>>,
+    /// What this computer calls itself, for when no name was chosen (`zone name`).
     pub computer_name: String,
     /// Where meeting recordings are kept. Without it the welcome does not say this computer
     /// keeps audio, and no phone sends any.
@@ -98,6 +99,11 @@ pub struct LinkState {
 impl LinkState {
     pub fn new(db: Arc<Mutex<Db>>, computer_name: String, audio: Option<Arc<AudioStore>>) -> Arc<Self> {
         Arc::new(Self { db, computer_name, audio, sessions: Semaphore::new(MAX_SESSIONS), live: Sessions::new() })
+    }
+
+    /// Whether some phone is in a session right now.
+    pub fn in_session(&self) -> bool {
+        !self.live.lock().is_empty()
     }
 }
 
@@ -407,13 +413,14 @@ async fn session(
         }
     };
 
-    let (database_id, items, resend_all) = {
+    let (database_id, items, resend_all, name) = {
         let db = state.db.clone();
+        let own_name = state.computer_name.clone();
         let endpoint_id = endpoint_id.to_string();
         blocking(move || {
             let db = db.lock().map_err(poisoned)?;
             let resend = db.device(&endpoint_id)?.map(|d| d.resend_all).unwrap_or(false);
-            Ok((db.database_id()?, db.total_items()?, resend))
+            Ok((db.database_id()?, db.total_items()?, resend, db.computer_name_or(&own_name)))
         })
         .await?
     };
@@ -423,7 +430,7 @@ async fn session(
         "v": PROTOCOL_VERSION,
         "computer": {
             "id": database_id,
-            "name": state.computer_name,
+            "name": name,
             "os": std::env::consts::OS,
             "version": env!("CARGO_PKG_VERSION"),
         },

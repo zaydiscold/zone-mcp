@@ -330,7 +330,7 @@ pub fn clipboard(action: Setting, as_json: bool) -> Result<()> {
         None => println!("Clipboard tool: none found, so nothing can be copied. {}", how_to_get_a_tool()),
     }
     if on && status["daemon_running"] != true {
-        println!("zone is not running, so nothing arrives until it is: `zone install` or `zone serve`.");
+        println!("zone is not running, so nothing arrives until it is: `zone start`.");
     }
     Ok(())
 }

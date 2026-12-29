@@ -60,6 +60,10 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-uti
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# The name the person gave the Mac (paths.rs). Already in the build through iroh.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-system-configuration = { version = "0.3", default-features = false, features = ["std", "SCDynamicStore", "SCDynamicStoreCopySpecific"] }
+
 # The clipboard and the person's own registry values (the login entry), called directly: see
 # src/win.rs. And the tray icon and its menu: see src/tray/win.rs. Already in the build through
 # tokio and iroh, so this adds no new crate.

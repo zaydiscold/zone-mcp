@@ -2,6 +2,7 @@
 //! and serves the local web page.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -25,6 +26,8 @@ const SETTING_POLL: Duration = Duration::from_secs(5);
 const INFO_POLL: Duration = Duration::from_secs(5);
 /// How long the relay must be gone before the log and the feed say so.
 const RELAY_GRACE: Duration = Duration::from_secs(60);
+/// The longest wait between two new endpoints while the relay stays gone ([`more_patience`]).
+const RELAY_PATIENCE_MOST: Duration = Duration::from_secs(30 * 60);
 /// How often a running zone looks at its own program file, to see whether an update replaced
 /// it. `ZONE_SELF_CHECK_SECONDS` shortens it for tests.
 const SELF_POLL: Duration = Duration::from_secs(10);
@@ -368,6 +371,7 @@ async fn supervise_link(
 ) -> std::convert::Infallible {
     let mut delay = Duration::from_secs(1);
     let mut relay_lost = false;
+    let mut patience = RELAY_GRACE;
     loop {
         let started = Instant::now();
         let mut tasks = tokio::task::JoinSet::new();
@@ -376,7 +380,13 @@ async fn supervise_link(
             link::accept_loop(listener, sessions).await;
             "accept_loop_stopped"
         });
-        tasks.spawn(keep_info_fresh(endpoint.clone(), info.clone(), dir.clone(), db.clone(), relay_lost));
+        let relay_seen = Arc::new(AtomicBool::new(false));
+        tasks.spawn(keep_info_fresh(endpoint.clone(), info.clone(), dir.clone(), db.clone(), Relay {
+            lost: relay_lost,
+            patience,
+            seen: relay_seen.clone(),
+            state: state.clone(),
+        }));
         let reason = match tasks.join_next().await {
             Some(Ok(reason)) => reason,
             Some(Err(error)) => {
@@ -386,6 +396,11 @@ async fn supervise_link(
             None => unreachable!(),
         };
         relay_lost = reason == "relay_lost";
+        patience = match (relay_seen.load(Ordering::Relaxed), relay_lost) {
+            (true, _) => RELAY_GRACE,
+            (false, true) => more_patience(patience),
+            (false, false) => patience,
+        };
         tasks.shutdown().await;
         warn!("link: restarting endpoint ({reason})");
         if let Ok(mut current) = info.lock() {
@@ -421,21 +436,46 @@ async fn supervise_link(
     }
 }
 
-fn woke(wall: Duration, monotonic: Duration) -> bool {
-    wall.saturating_sub(monotonic) > Duration::from_secs(15)
+/// Whether this computer slept through a pause that was meant to last `meant`. Told by the wall
+/// clock alone: the monotonic clock stops during sleep on a Mac and on Linux and runs on in
+/// Windows, so comparing the two never noticed a Windows laptop waking up. A computer too busy to
+/// come back for that long looks the same, and looking at its network once more does no harm.
+fn woke(wall: Duration, meant: Duration) -> bool {
+    wall.saturating_sub(meant) > Duration::from_secs(15)
+}
+
+/// How long to wait for the relay before the next new endpoint, when the last one never reached
+/// it either. A new endpoint has a new port, so where the relay cannot be reached at all (a
+/// company network, a router with no internet) starting one every minute would keep moving the
+/// computer away from phones that reach it directly.
+fn more_patience(patience: Duration) -> Duration {
+    (patience * 5).min(RELAY_PATIENCE_MOST)
+}
+
+/// What [`keep_info_fresh`] needs to decide that the endpoint should be replaced.
+struct Relay {
+    /// The loss was already said, by the endpoint before this one.
+    lost: bool,
+    /// How long the relay may be gone.
+    patience: Duration,
+    /// Set once this endpoint has reached the relay.
+    seen: Arc<AtomicBool>,
+    /// A phone that is syncing directly is never cut off for the relay's sake.
+    state: Arc<LinkState>,
 }
 
 /// Keeps `daemon.json` describing how this computer can be reached right now.
-async fn keep_info_fresh(endpoint: Endpoint, info: Arc<Mutex<DaemonInfo>>, dir: PathBuf, db: Arc<Mutex<Db>>, relay_lost: bool) -> &'static str {
+async fn keep_info_fresh(endpoint: Endpoint, info: Arc<Mutex<DaemonInfo>>, dir: PathBuf, db: Arc<Mutex<Db>>, relay: Relay) -> &'static str {
     // What the log and the feed last said: None before anything was said, then connected or not.
-    let mut said = relay_lost.then_some(false);
-    let mut previous = (SystemTime::now(), Instant::now());
+    let mut said = relay.lost.then_some(false);
+    let mut previous = SystemTime::now();
+    let mut pause = Duration::ZERO;
     let mut lost_since: Option<std::time::Instant> = None;
     let mut polls = 0u32;
     loop {
-        let now = (SystemTime::now(), Instant::now());
-        if woke(now.0.duration_since(previous.0).unwrap_or_default(), now.1.duration_since(previous.1)) {
-            info!("link: clock advanced during sleep, refreshing network paths");
+        let now = SystemTime::now();
+        if woke(now.duration_since(previous).unwrap_or_default(), pause) {
+            info!("link: this computer was asleep, looking at its network again");
             lost_since = None;
             if tokio::time::timeout(INFO_POLL, endpoint.network_change()).await.is_err() {
                 return "wake_refresh_timeout";
@@ -445,6 +485,9 @@ async fn keep_info_fresh(endpoint: Endpoint, info: Arc<Mutex<DaemonInfo>>, dir: 
         let addr = endpoint.addr();
         let relay_url = addr.relay_urls().next().map(|url| url.to_string());
         let relay_connected = endpoint.home_relay_status().get().iter().any(|status| status.is_connected());
+        if relay_connected {
+            relay.seen.store(true, Ordering::Relaxed);
+        }
         let direct_addrs: Vec<String> = addr.ip_addrs().map(|a| a.to_string()).collect();
         let bound: Vec<String> = endpoint.bound_sockets().iter().map(|s| s.to_string()).collect();
         // The relay connection blinks: on a laptop going in and out of sleep it dropped and came
@@ -492,13 +535,14 @@ async fn keep_info_fresh(endpoint: Endpoint, info: Arc<Mutex<DaemonInfo>>, dir: 
                 let _ = current.write(&dir);
             }
         }
-        if lost_since.is_some_and(|since| since.elapsed() >= RELAY_GRACE) {
+        if lost_since.is_some_and(|since| since.elapsed() >= relay.patience) && !relay.state.in_session() {
             return "relay_lost";
         }
         // Look often while the relay connection is still coming up, then settle down.
         let young = polls < 30;
         polls += 1;
-        tokio::time::sleep(if young { Duration::from_secs(1) } else { INFO_POLL }).await;
+        pause = if young { Duration::from_secs(1) } else { INFO_POLL };
+        tokio::time::sleep(pause).await;
     }
 }
 
@@ -532,10 +576,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wake_requires_more_than_fifteen_extra_wall_seconds() {
-        assert!(!woke(Duration::from_secs(20), Duration::from_secs(5)));
-        assert!(woke(Duration::from_secs(21), Duration::from_secs(5)));
-        assert!(!woke(Duration::ZERO, Duration::from_secs(5)));
+    fn a_pause_that_took_far_longer_than_meant_was_sleep() {
+        assert!(!woke(Duration::from_secs(20), INFO_POLL));
+        assert!(woke(Duration::from_secs(21), INFO_POLL));
+        assert!(!woke(Duration::ZERO, INFO_POLL), "the clock was set back");
+    }
+
+    #[test]
+    fn a_relay_that_never_answers_is_asked_less_and_less_often() {
+        let waits: Vec<u64> = std::iter::successors(Some(RELAY_GRACE), |p| Some(more_patience(*p))).take(5).map(|p| p.as_secs()).collect();
+        assert_eq!(waits, [60, 300, 1500, 1800, 1800]);
     }
 
     #[tokio::test]

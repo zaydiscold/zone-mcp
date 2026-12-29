@@ -607,7 +607,7 @@ pub fn decode_base64(text: &str) -> Option<Vec<u8>> {
     };
     let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
     let groups = bytes.len() / 4;
-    for (index, group) in bytes.chunks_exact(4).enumerate() {
+    for (index, group) in bytes.as_chunks::<4>().0.iter().enumerate() {
         let pad = group.iter().rev().take_while(|b| **b == b'=').count();
         if pad > 2 || (pad > 0 && index + 1 != groups) {
             return None;
