@@ -109,6 +109,11 @@ pub fn launchd_plist(plan: &Plan) -> String {
         <key>SuccessfulExit</key>
         <false/>
     </dict>
+    <key>SoftResourceLimits</key>
+    <dict>
+        <key>NumberOfFiles</key>
+        <integer>4096</integer>
+    </dict>
     <key>ThrottleInterval</key>
     <integer>10</integer>
     <key>ProcessType</key>
@@ -679,6 +684,7 @@ mod tests {
         assert!(text.contains("<string>serve</string>\n        <string>--quiet</string>"));
         assert!(text.contains("<key>RunAtLoad</key>\n    <true/>"));
         assert!(text.contains("<key>SuccessfulExit</key>\n        <false/>"));
+        assert!(text.contains("<key>SoftResourceLimits</key>\n    <dict>\n        <key>NumberOfFiles</key>\n        <integer>4096</integer>"));
         // Joined with this platform's separator, so the test also passes when run on Windows.
         let log = Path::new("/Users/zed/Library/Application Support/Zone").join("launchd.log");
         assert!(text.contains(&format!("<string>{}</string>", log.display())));

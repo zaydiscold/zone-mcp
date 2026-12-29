@@ -112,3 +112,8 @@ lto = "fat"
 codegen-units = 1
 strip = true
 panic = "abort"
+
+# SQLite does the work every search, count and import waits for, so it is built for speed. The
+# rest stays small.
+[profile.release.package.libsqlite3-sys]
+opt-level = 3

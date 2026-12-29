@@ -98,13 +98,16 @@ private struct MainPage: View {
             Hairline()
             // Something that needs the person keeps a box of its own; everything else is a
             // block on the paper with a label, divided by hairlines.
-            if model.loginItemStalled || isDaemonProblem || model.permissionIssue != nil {
+            if model.loginItemStalled || isDaemonProblem || model.daemon == .stopped || model.permissionIssue != nil {
                 VStack(alignment: .leading, spacing: 10) {
                     if model.loginItemStalled {
                         stalledBanner
                     }
                     if case let .problem(message) = model.daemon {
                         problemBanner(message)
+                    }
+                    if model.daemon == .stopped {
+                        stoppedBanner
                     }
                     if let issue = model.permissionIssue {
                         permissionBanner(issue.text, issue.permission)
@@ -281,7 +284,7 @@ private struct MainPage: View {
             } else {
                 StatusDot(color: Zone.accentGraphic(scheme), pulses: model.isSyncing, size: 8)
             }
-        case .checking, .starting, .waitingForLoginItem:
+        case .checking, .starting, .waitingForLoginItem, .stopped:
             StatusDot(color: model.loginItemStalled ? Zone.alarm : Zone.muted(scheme), hollow: !model.loginItemStalled, size: 8)
         case .problem:
             StatusDot(color: Zone.alarm, size: 8)
@@ -337,6 +340,22 @@ private struct MainPage: View {
         .padding(10)
         .background(Zone.alarm.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Zone.alarm.opacity(0.4), lineWidth: 1))
+    }
+
+    /// Someone stopped zone on purpose. Nothing is wrong, and one click starts it.
+    private var stoppedBanner: some View {
+        HStack(alignment: .center, spacing: 10) {
+            Text("zone was stopped, so your iPhone cannot sync with this Mac until you start it.")
+                .font(.system(size: 11.5))
+                .foregroundStyle(Zone.ink(scheme))
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button("Start") { model.startAgain() }
+                .buttonStyle(ZonePillButtonStyle(filled: true))
+        }
+        .padding(10)
+        .background(Zone.accentGraphic(scheme).opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Zone.accentGraphic(scheme).opacity(0.35), lineWidth: 1))
     }
 
     /// Something macOS has to allow, with the button that shows where.

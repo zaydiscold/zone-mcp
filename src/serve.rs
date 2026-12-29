@@ -87,6 +87,36 @@ impl Stop {
     }
 }
 
+/// A terminal or an older login item can start us with room for only 256 open files.
+#[cfg(unix)]
+fn raise_file_limit() -> std::io::Result<()> {
+    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: limit is writable and has the platform's rlimit layout.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let target = limit.rlim_max.min(4096);
+    if limit.rlim_cur < target {
+        limit.rlim_cur = target;
+        // SAFETY: the initialized limit retains the hard limit returned above.
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// Leave a stop intended for this process (or its keeper) in place.
+fn clear_stale_stop(dir: &Path, since: f64) {
+    let path = background::stop_request_path(dir);
+    if path.exists() && !background::stop_requested_since(dir, since)
+        && let Err(error) = std::fs::remove_file(&path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        warn!("could not clear {}: {error}", path.display());
+    }
+}
+
 pub async fn run(options: Options) -> Result<std::process::ExitCode> {
     // Where this program is, as it was started: asked now, before anything can replace it.
     let program = std::env::current_exe().ok();
@@ -98,6 +128,11 @@ pub async fn run(options: Options) -> Result<std::process::ExitCode> {
     };
     let mut stops = StopSignals::listen();
     crate::log::init(&paths::log_file(&dir), !options.quiet);
+
+    #[cfg(unix)]
+    if let Err(error) = raise_file_limit() {
+        warn!("could not raise the open file limit: {error}");
+    }
 
     let db = Db::open_default()?;
     // Trim any WAL left over from earlier sessions before serving.
@@ -124,6 +159,8 @@ pub async fn run(options: Options) -> Result<std::process::ExitCode> {
     let preferred = options.port.or_else(env_port).unwrap_or(web::DEFAULT_PORT);
     let (listener, port) = web::bind(preferred).await?;
 
+    // Only the lock owner clears the previous stop, just before announcing this start.
+    clear_stale_stop(&dir, stop_horizon);
     let info = Arc::new(Mutex::new(DaemonInfo {
         pid: std::process::id(),
         version: env!("CARGO_PKG_VERSION").to_string(),
@@ -479,7 +516,7 @@ async fn keep_info_fresh(endpoint: Endpoint, info: Arc<Mutex<DaemonInfo>>, dir: 
         if woke(now.duration_since(previous).unwrap_or_default(), pause) {
             info!("link: this computer was asleep, looking at its network again");
             lost_since = None;
-            if tokio::time::timeout(INFO_POLL, endpoint.network_change()).await.is_err() {
+            if tokio::time::timeout(INFO_POLL, endpoint.network_change()).await.is_err() && !relay.state.in_session() {
                 return "wake_refresh_timeout";
             }
         }
@@ -582,6 +619,17 @@ async fn watch_backup_folder(db: Arc<Mutex<Db>>, info: Arc<Mutex<DaemonInfo>>, d
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_restart_clears_only_an_old_stop_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = background::stop_request_path(dir.path());
+        std::fs::write(&path, "10.5\n").unwrap();
+        clear_stale_stop(dir.path(), 10.5);
+        assert!(path.exists());
+        clear_stale_stop(dir.path(), 11.0);
+        assert!(!path.exists());
+    }
 
     #[test]
     fn a_pause_that_took_far_longer_than_meant_was_sleep() {

@@ -1,6 +1,6 @@
 //! Carrier 1: Link. The computer's side of the iroh conversation in PROTOCOL.md.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,7 +15,7 @@ use tokio::sync::{Semaphore, watch};
 
 use crate::audio::{self, AudioStore, Ready, Stored};
 use crate::codec::{self, FrameError, IDLE_TIMEOUT};
-use crate::db::{Admission, Applied, Db, Delivery, PhoneInfo};
+use crate::db::{self, Admission, Applied, Db, Delivery, PhoneInfo};
 use crate::item::{Carrier, Item};
 use crate::{events, paths};
 use crate::{info, warn};
@@ -654,40 +654,30 @@ async fn exchange(
                 }
             }
             Some("reconcile") => {
-                if let Some(obj) = frame.get("kinds").and_then(Value::as_object) {
-                    let mut kinds = std::collections::BTreeMap::new();
-                    for (kind, value) in obj {
-                        if let Some(list) = value.as_array() {
-                            let ids: Vec<String> = list.iter().filter_map(Value::as_str).map(String::from).collect();
-                            kinds.insert(kind.clone(), ids);
-                        }
+                let kinds = live_ids(&frame).with_context(|| format!("{short} sent a damaged reconcile, and nothing was removed"))?;
+                let db = state.db.clone();
+                let device_id = phone.id.clone();
+                let endpoint_id = endpoint_id.to_string();
+                let phone_name = phone.name.clone();
+                let pruned = blocking(move || {
+                    let now = paths::now_unix();
+                    let mut db = db.lock().map_err(poisoned)?;
+                    let pruned = db.reconcile_live_ids_durable(device_id.as_deref(), &kinds, now)?;
+                    if pruned > 0 {
+                        events::record(
+                            &db,
+                            "link_reconciled",
+                            json!({ "device": phone_name, "device_id": endpoint_id, "pruned": pruned }),
+                        );
                     }
-                    if !kinds.is_empty() {
-                        let db = state.db.clone();
-                        let device_id = phone.id.clone();
-                        let endpoint_id = endpoint_id.to_string();
-                        let phone_name = phone.name.clone();
-                        let pruned = blocking(move || {
-                            let now = paths::now_unix();
-                            let mut db = db.lock().map_err(poisoned)?;
-                            let pruned = db.reconcile_live_ids_durable(device_id.as_deref(), &kinds, now)?;
-                            if pruned > 0 {
-                                events::record(
-                                    &db,
-                                    "link_reconciled",
-                                    json!({ "device": phone_name, "device_id": endpoint_id, "pruned": pruned }),
-                                );
-                            }
-                            Ok(pruned)
-                        })
-                        .await?;
-                        if pruned > 0 {
-                            tally.applied.deletions += pruned;
-                            tally.applied.removed += pruned;
-                            info!("link: {short} reconciled {pruned} deleted items");
-                            sweep_audio(state, &short).await;
-                        }
-                    }
+                    Ok(pruned)
+                })
+                .await?;
+                if pruned > 0 {
+                    tally.applied.deletions += pruned;
+                    tally.applied.removed += pruned;
+                    info!("link: {short} reconciled {pruned} deleted items");
+                    sweep_audio(state, &short).await;
                 }
             }
             // Meeting audio (PROTOCOL.md, "Meeting audio"). A zone that keeps none never said
@@ -825,6 +815,33 @@ async fn wait_for_place<'a>(state: &'a LinkState, cancel: &mut watch::Receiver<b
             _ => Place::Busy,
         },
     }
+}
+
+/// The kinds a `reconcile` carries. Both are always there, an empty list included.
+const RECONCILED_KINDS: [&str; 2] = ["note", "meeting"];
+
+/// The ids in a `reconcile` frame, or why the frame cannot be trusted.
+///
+/// Whatever is missing from these lists gets deleted, so nothing here is guessed or passed
+/// over: a missing list, or one entry that is not an id, refuses the whole frame. An empty list
+/// is a real answer (the phone has none left). Other kinds are ignored, as PROTOCOL.md says.
+fn live_ids(frame: &Value) -> Result<BTreeMap<String, Vec<String>>> {
+    let kinds = frame.get("kinds").and_then(Value::as_object).context("`kinds` is not an object")?;
+    let mut live = BTreeMap::new();
+    for kind in RECONCILED_KINDS {
+        let list = kinds.get(kind).with_context(|| format!("`kinds` has no `{kind}`"))?;
+        let list = list.as_array().with_context(|| format!("`{kind}` is not an array"))?;
+        let ids = list
+            .iter()
+            .enumerate()
+            .map(|(at, id)| {
+                let id = id.as_str().filter(|id| db::is_live_id(id));
+                id.map(str::to_string).with_context(|| format!("entry {at} of `{kind}` is not an id"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        live.insert(kind.to_string(), ids);
+    }
+    Ok(live)
 }
 
 /// Runs database work off the async threads.
@@ -1069,5 +1086,38 @@ mod tests {
         assert_eq!([4, 5, 8].map(|s| sending.frame(at(s))), [true, false, true]);
         // A phone that keeps its session open and sends one thing a minute is not sending.
         assert_eq!([60, 120, 180].map(|s| sending.frame(at(s))), [false, false, false]);
+    }
+
+    #[test]
+    fn a_reconcile_is_taken_whole_or_not_at_all() {
+        let read = |kinds: Value| live_ids(&json!({ "t": "reconcile", "kinds": kinds }));
+        let both = read(json!({ "note": ["N1", "N2"], "meeting": ["M1"] })).unwrap();
+        assert_eq!((both["note"].as_slice(), both["meeting"].as_slice()), (&["N1".to_string(), "N2".to_string()][..], &["M1".to_string()][..]));
+        // None left is a real answer, and a kind this computer does not reconcile is ignored.
+        let none = read(json!({ "note": [], "meeting": [], "clip": "whatever" })).unwrap();
+        assert_eq!((none.len(), none["note"].len(), none["meeting"].len()), (2, 0, 0));
+
+        assert!(live_ids(&json!({ "t": "reconcile" })).is_err());
+        for bad in [
+            Value::Null,
+            json!([]),
+            json!({}),
+            json!({ "note": [] }),
+            json!({ "meeting": [] }),
+            json!({ "note": null, "meeting": [] }),
+            json!({ "note": "N1", "meeting": [] }),
+            json!({ "note": { "0": "N1" }, "meeting": [] }),
+            json!({ "note": ["N1", 7], "meeting": [] }),
+            json!({ "note": ["N1", null], "meeting": [] }),
+            json!({ "note": ["N1", ["N2"]], "meeting": [] }),
+            json!({ "note": ["N1", ""], "meeting": [] }),
+            json!({ "note": ["N1"], "meeting": ["  "] }),
+            json!({ "note": ["N".repeat(129)], "meeting": [] }),
+        ] {
+            assert!(read(bad.clone()).is_err(), "{bad}");
+        }
+        // What is wrong is said without repeating what was sent.
+        let error = format!("{:#}", read(json!({ "note": ["N1", { "secret": 1 }], "meeting": [] })).unwrap_err());
+        assert_eq!(error, "entry 1 of `note` is not an id");
     }
 }

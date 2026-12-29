@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// What a finished command left behind.
@@ -67,7 +68,12 @@ public struct ZoneProcessRunner: ZoneRunning {
         }
     }
 
-    /// Runs a program to its end and collects what it printed.
+    /// How long a program has to end after each signal it is sent for taking too long.
+    static let killPatience: TimeInterval = 2
+
+    /// Runs a program to its end and collects what it printed. One that takes too long is
+    /// asked to end (SIGTERM), then made to (SIGKILL), and this returns in any case: at most
+    /// twice `killPatience` after the timeout.
     public static func runAndWait(binary: URL, arguments: [String], environment: [String: String], timeout: TimeInterval) throws -> CommandOutput {
         guard FileManager.default.isExecutableFile(atPath: binary.path) else {
             throw ZoneError.missing(binary.path)
@@ -80,13 +86,14 @@ public struct ZoneProcessRunner: ZoneRunning {
         let out = Pipe(), err = Pipe()
         process.standardOutput = out
         process.standardError = err
+        let exited = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in exited.signal() }
         try process.run()
 
         // Both pipes are drained while the program runs, so a long answer never blocks it.
         final class Collected: @unchecked Sendable {
             var out = Data()
             var err = Data()
-            var timedOut = false
         }
         let collected = Collected()
         let readers = DispatchGroup()
@@ -100,21 +107,18 @@ public struct ZoneProcessRunner: ZoneRunning {
             collected.err = err.fileHandleForReading.readDataToEndOfFile()
             readers.leave()
         }
-        let deadline = DispatchWorkItem {
-            if process.isRunning {
-                collected.timedOut = true
-                process.terminate()
+        if exited.wait(timeout: .now() + timeout) == .timedOut {
+            process.terminate()
+            if exited.wait(timeout: .now() + killPatience) == .timedOut {
+                if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+                // Not even that ends a program stuck inside the system. It is left behind.
+                _ = exited.wait(timeout: .now() + killPatience)
             }
+            throw ZoneError.timedOut(arguments.first ?? "")
         }
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: deadline)
-        process.waitUntilExit()
-        deadline.cancel()
         // A grandchild that inherited the pipes (the browser opened by `zone open`) can hold
         // them open after zone itself is done. Do not wait for it for ever.
         _ = readers.wait(timeout: .now() + 2)
-        if collected.timedOut {
-            throw ZoneError.timedOut(arguments.first ?? "")
-        }
         return CommandOutput(status: process.terminationStatus, stdout: collected.out, stderr: collected.err)
     }
 }
@@ -216,21 +220,24 @@ public struct ZoneClient: Sendable {
         return text.hasPrefix("zone ") ? String(text.dropFirst(5)) : text
     }
 
+    // What this zone can do. Nil when it did not answer (a busy Mac, a program being
+    // replaced): that says nothing about it, so the caller asks again later.
+
     /// True when this zone has the `events` command.
-    public func hasEvents() async -> Bool {
-        guard let output = try? await runner.run(["events", "--help"], timeout: 10) else { return false }
+    public func hasEvents() async -> Bool? {
+        guard let output = try? await runner.run(["events", "--help"], timeout: 10) else { return nil }
         return output.status == 0
     }
 
     /// True when this zone can open the Flash page in one step (`zone open --flash`).
-    public func hasFlashOpen() async -> Bool {
-        guard let output = try? await runner.run(["open", "--help"], timeout: 10), output.status == 0 else { return false }
-        return output.text.contains("--flash")
+    public func hasFlashOpen() async -> Bool? {
+        guard let output = try? await runner.run(["open", "--help"], timeout: 10) else { return nil }
+        return output.status == 0 && output.text.contains("--flash")
     }
 
     /// True when this zone has clips (`zone clip`, `zone clipboard`).
-    public func hasClips() async -> Bool {
-        guard let output = try? await runner.run(["clipboard", "--help"], timeout: 10) else { return false }
+    public func hasClips() async -> Bool? {
+        guard let output = try? await runner.run(["clipboard", "--help"], timeout: 10) else { return nil }
         return output.status == 0
     }
 
@@ -316,10 +323,11 @@ public struct ZoneClient: Sendable {
     }
 
     /// True when the zone that is running writes down what happens (so `zone events` has
-    /// something to say about it). An older zone that the app did not start may not.
-    public func daemonRecordsEvents(pid: Int) async -> Bool {
-        guard let output = try? await runner.run(["events", "--json", "--limit", "2000"], timeout: 15), output.status == 0 else { return false }
-        return EventLineDecoder.daemonStarted(pid: pid, in: output.text)
+    /// something to say about it). An older zone that the app did not start may not. Nil when
+    /// zone did not answer.
+    public func daemonRecordsEvents(pid: Int) async -> Bool? {
+        guard let output = try? await runner.run(["events", "--json", "--limit", "2000"], timeout: 15) else { return nil }
+        return output.status == 0 && EventLineDecoder.daemonStarted(pid: pid, in: output.text)
     }
 
     /// Takes zone out of an AI client.

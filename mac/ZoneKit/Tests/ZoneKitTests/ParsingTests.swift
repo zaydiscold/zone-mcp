@@ -336,7 +336,7 @@ final class ParsingTests: XCTestCase {
         let said = try await client.resync()
         XCTAssertEqual(said, "At its next sync, the phone will send its whole library again.")
         let hasEvents = await client.hasEvents()
-        XCTAssertFalse(hasEvents, "this zone has no events command")
+        XCTAssertEqual(hasEvents, false, "this zone has no events command")
     }
 
     func testTheFlashLinkCarriesTheKeyToTheFlashPage() async throws {
@@ -403,5 +403,46 @@ final class ParsingTests: XCTestCase {
         } catch {
             XCTAssertEqual(error as? ZoneError, .timedOut("30"))
         }
+    }
+
+    func testAProgramThatIgnoresBeingAskedToStopIsKilled() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("zonekit-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let script = folder.appendingPathComponent("zone"), pidFile = folder.appendingPathComponent("pid")
+        try Data("#!/bin/sh\ntrap '' TERM\necho $$ > '\(pidFile.path)'\nwhile :; do /bin/sleep 0.2; done\n".utf8).write(to: script)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+        let began = Date()
+        do {
+            _ = try await ZoneProcessRunner(binary: script, environment: [:]).run(["status"], timeout: 1)
+            XCTFail("should have timed out")
+        } catch {
+            XCTAssertEqual(error as? ZoneError, .timedOut("status"))
+        }
+        let took = Date().timeIntervalSince(began)
+        XCTAssertGreaterThan(took, 2.5, "it is asked first, and has a while to end by itself")
+        XCTAssertLessThan(took, 6)
+        let pid = try XCTUnwrap(Int(String(contentsOf: pidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)))
+        XCTAssertFalse(ProcessLookup.isAlive(pid))
+    }
+
+    func testAZoneThatDoesNotAnswerHasNotSaidWhatItCanDo() async {
+        struct Silent: ZoneRunning {
+            func run(_ arguments: [String], timeout: TimeInterval) async throws -> CommandOutput {
+                throw ZoneError.timedOut(arguments.first ?? "")
+            }
+        }
+        let silent = ZoneClient(runner: Silent())
+        let events = await silent.hasEvents(), clips = await silent.hasClips(), flash = await silent.hasFlashOpen()
+        let records = await silent.daemonRecordsEvents(pid: 1)
+        XCTAssertNil(events)
+        XCTAssertNil(clips)
+        XCTAssertNil(flash)
+        XCTAssertNil(records)
+        // One that answers without knowing the command has said no.
+        let older = ZoneClient(runner: FakeRunner(answers: ["open --help": CommandOutput(text: "Usage: zone open")]))
+        let olderFlash = await older.hasFlashOpen(), olderRecords = await older.daemonRecordsEvents(pid: 1)
+        XCTAssertEqual(olderFlash, false)
+        XCTAssertEqual(olderRecords, false)
     }
 }

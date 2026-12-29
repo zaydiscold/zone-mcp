@@ -743,8 +743,8 @@ enum DevAction {
     },
 }
 
-fn runtime() -> Result<tokio::runtime::Runtime> {
-    Ok(tokio::runtime::Builder::new_multi_thread().enable_all().build()?)
+fn network_runtime() -> Result<tokio::runtime::Runtime> {
+    Ok(tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?)
 }
 
 fn run(cli: Cli) -> Result<ExitCode> {
@@ -758,7 +758,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             if background {
                 return background::serve_background(port);
             }
-            return runtime()?.block_on(serve::run(serve::Options { port, quiet }));
+            return network_runtime()?.block_on(serve::run(serve::Options { port, quiet }));
         }
         Command::Start => service::start()?,
         Command::Stop => {
@@ -835,7 +835,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::Import { path } => admin::import(&path)?,
         Command::BackupFolder { path, clear } => admin::backup_folder(path.as_deref(), clear)?,
         Command::Mcp { view, action } => match action {
-            None => runtime()?.block_on(mcp::serve(tools::Access { read_only: view.read_only, scope: view.scope()? }))?,
+            None => {
+                // Each client starts its own server. Tokio handles blocking stdio separately.
+                let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+                runtime.block_on(mcp::serve(tools::Access { read_only: view.read_only, scope: view.scope()? }))?;
+            }
             Some(McpAction::Install { clients, all, view: install_view }) => {
                 let view = install_view.or(&view);
                 let wish = clients::Wish { read_only: view.read_only, read_write: view.read_write, scope: view.scope()?, view_named: view.names_a_view() };
@@ -925,7 +929,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     audio_chunk,
                     audio_cut_after,
                 };
-                let report = runtime()?.block_on(fakephone::run(options))?;
+                let report = network_runtime()?.block_on(fakephone::run(options))?;
                 println!("{}", serde_json::to_string_pretty(&report)?);
             }
             DevAction::FlashEncode { out, secret, file, count, start_index, chunk, frames, first_frame, scale, quiet, session, phone_id, name, color, levels } => {

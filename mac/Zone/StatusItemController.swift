@@ -24,6 +24,8 @@ final class StatusItemController: NSObject {
     private var animation: Timer?
     private var phase = 0.0
     private var shownState: MenuBarState?
+    /// Lets go of the closed window after a while.
+    private var releaseTimer: Timer?
     private var height: CGFloat = 480
     /// The app that was in front when the window opened: Command-Return pastes into it.
     private(set) var appBehind: NSRunningApplication?
@@ -110,6 +112,8 @@ final class StatusItemController: NSObject {
     func show(page: PopoverNavigation.Page? = nil, takeKeyboard: Bool = true) {
         if let page { navigation.page = page }
         guard !isOpen else { return }
+        releaseTimer?.invalidate()
+        releaseTimer = nil
         let front = NSWorkspace.shared.frontmostApplication
         appBehind = front?.processIdentifier == ProcessInfo.processInfo.processIdentifier ? nil : front
         let panel = self.panel ?? makePanel()
@@ -205,6 +209,25 @@ final class StatusItemController: NSObject {
         navigation.allPrompts = false
         model.search.clear()
         navigation.cursor = ListCursor()
+        releaseLater()
+    }
+
+    /// A closed window is still drawn again whenever something it shows changes. It is kept
+    /// for a minute, so opening it again soon is instant, and then let go.
+    private func releaseLater() {
+        releaseTimer?.invalidate()
+        let timer = Timer(timeInterval: 60, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, !self.isOpen else { return }
+                self.releaseTimer = nil
+                self.panel?.contentView = nil
+                self.panel?.close()
+                self.panel = nil
+            }
+        }
+        timer.tolerance = 10
+        RunLoop.main.add(timer, forMode: .common)
+        releaseTimer = timer
     }
 
     private func makePanel() -> PopoverPanel {

@@ -362,6 +362,11 @@ fn string(object: &Map<String, Value>, key: &str) -> Option<String> {
     object.get(key).and_then(Value::as_str).map(str::to_string)
 }
 
+/// A text without the space around it, which is how the phone sends every text.
+fn trimmed(object: &Map<String, Value>, key: &str) -> String {
+    object.get(key).and_then(Value::as_str).unwrap_or_default().trim().to_string()
+}
+
 fn id(object: &Map<String, Value>) -> Option<String> {
     let id = object.get("id")?.as_str()?.trim();
     if id.is_empty() || id.len() > 128 { None } else { Some(id.to_ascii_uppercase()) }
@@ -377,7 +382,7 @@ fn note(record: &Map<String, Value>) -> Option<Item> {
         source: None,
         created_at,
         updated_at,
-        text: string(record, "text").unwrap_or_default(),
+        text: trimmed(record, "text"),
         title: None,
         duration_s: None,
         engine: None,
@@ -388,16 +393,26 @@ fn note(record: &Map<String, Value>) -> Option<Item> {
     })
 }
 
-/// `{"id","text","createdAt","updatedAt","audioSeconds","engine","source","status",
+/// `{"id","text","written"?,"createdAt","updatedAt","audioSeconds","engine","source","status",
 ///   "destination"?, "recoveredFrom"?, "interruptions"?}`
+///
+/// `text` is what the recognizer heard and `written` what Zone made of it: the words that went
+/// into the field. The item is built the way the phone builds the one it sends over Link
+/// (PROTOCOL.md, Items), so reading a backup of something Link delivered changes nothing.
 fn dictation(record: &Map<String, Value>) -> Option<Item> {
     let created_at = number(record, "createdAt")? + APPLE_EPOCH;
     let updated_at = number(record, "updatedAt").map(|t| t + APPLE_EPOCH).unwrap_or(created_at);
+    let heard = trimmed(record, "text");
+    let written = trimmed(record, "written");
+    let text = if written.is_empty() { heard.clone() } else { written };
     let mut extra = Map::new();
+    if text != heard {
+        extra.insert("recognized".to_string(), json!(heard));
+    }
     if let Some(recovered) = number(record, "recoveredFrom") {
         extra.insert("recovered_from".to_string(), json!(recovered + APPLE_EPOCH));
     }
-    if let Some(destination) = string(record, "destination") {
+    if let Some(destination) = string(record, "destination").filter(|d| !d.is_empty()) {
         extra.insert("destination".to_string(), json!(destination));
     }
     if let Some(interruptions) = record.get("interruptions").and_then(Value::as_i64) {
@@ -409,9 +424,9 @@ fn dictation(record: &Map<String, Value>) -> Option<Item> {
         source: string(record, "source"),
         created_at,
         updated_at,
-        text: string(record, "text").unwrap_or_default(),
+        text,
         title: None,
-        duration_s: number(record, "audioSeconds"),
+        duration_s: number(record, "audioSeconds").filter(|s| *s > 0.0),
         engine: string(record, "engine").filter(|e| !e.is_empty()),
         status: string(record, "status"),
         extra: Value::Object(extra).to_string(),
@@ -590,6 +605,82 @@ mod tests {
 
         let empty = by_id("33333333-0000-4000-8000-000000000002");
         assert_eq!((empty.text.as_str(), empty.duration_s), ("", Some(0.5)));
+    }
+
+    /// One dictation as a backup holds it.
+    fn backed_up(record: Value) -> Item {
+        let body = json!({ "formatVersion": 1, "createdAt": 816317953.0, "dictations": [record] });
+        parse_manifest(&serde_json::to_vec(&body).unwrap()).unwrap().items.remove(0)
+    }
+
+    fn styled_record() -> Value {
+        json!({ "id": "22222222-0000-4000-8000-00000000000a", "text": "um send it at five no six", "written": "Send it at six.",
+                "createdAt": 816210000.25, "updatedAt": 816210004.5, "audioSeconds": 4, "engine": "fluidMiniCPU",
+                "source": "keyboard", "status": "inserted", "destination": "Mail", "interruptions": 2, "recoveredFrom": 816209000 })
+    }
+
+    /// The same dictation as the phone sends it: keys sorted, whole numbers with no fraction.
+    fn styled_over_link() -> Item {
+        Item::from_json(&json!({ "id": "22222222-0000-4000-8000-00000000000A", "kind": "dictation", "source": "keyboard",
+            "created_at": 816210000.25 + APPLE_EPOCH, "updated_at": 816210004.5 + APPLE_EPOCH, "text": "Send it at six.",
+            "duration_s": 4, "engine": "fluidMiniCPU", "status": "inserted", "rev": "abc123",
+            "extra": { "destination": "Mail", "interruptions": 2.0, "recognized": "um send it at five no six", "recovered_from": 1794516200 } }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_dictation_reads_as_what_was_written_and_keeps_what_was_heard() {
+        let styled = backed_up(styled_record());
+        assert_eq!(styled.text, "Send it at six.");
+        let extra: Value = serde_json::from_str(&styled.extra).unwrap();
+        assert_eq!(extra["recognized"], "um send it at five no six");
+
+        // Nothing written, only space, or the same words: what was heard is the text.
+        for written in [Value::Null, json!(""), json!(" \n"), json!("um send it at five no six ")] {
+            let mut record = styled_record();
+            record["written"] = written.clone();
+            let item = backed_up(record);
+            assert_eq!(item.text, "um send it at five no six", "written {written}");
+            assert!(!item.extra.contains("recognized"), "written {written}: {}", item.extra);
+        }
+    }
+
+    #[test]
+    fn a_backup_of_what_link_delivered_changes_nothing() {
+        let mut db = Db::open_in_memory().unwrap();
+        let sent = styled_over_link();
+        let link = Delivery { carrier: Carrier::Link, device_id: Some("PHONE"), received_at: 100.0 };
+        let backup = Delivery { carrier: Carrier::Backup, device_id: None, received_at: 200.0 };
+        assert_eq!(db.apply_items(std::slice::from_ref(&sent), &link).unwrap().inserted, 1);
+        let before = db.get(&sent.id).unwrap().unwrap();
+
+        let applied = db.apply_items(&[backed_up(styled_record())], &backup).unwrap();
+        assert_eq!((applied.unchanged, applied.replaced), (1, 0));
+        let after = db.get(&sent.id).unwrap().unwrap();
+        assert_eq!((after.text.as_str(), after.rev.as_deref()), ("Send it at six.", Some("abc123")));
+        assert_eq!((after.rev, after.extra, after.received_at), (before.rev, before.extra, before.received_at));
+    }
+
+    #[test]
+    fn a_row_an_earlier_zone_left_with_the_raw_words_is_repaired_by_the_next_backup() {
+        let mut db = Db::open_in_memory().unwrap();
+        // What zone 0.1.5 stored for the same record: the words as heard, and no `recognized`.
+        let mut raw = backed_up(styled_record());
+        raw.text = "um send it at five no six".to_string();
+        raw.extra = r#"{"recovered_from":1794516200.0,"destination":"Mail","interruptions":2}"#.to_string();
+        let backup = |at: f64| Delivery { carrier: Carrier::Backup, device_id: None, received_at: at };
+        db.apply_items(std::slice::from_ref(&raw), &backup(100.0)).unwrap();
+
+        let applied = db.apply_items(&[backed_up(styled_record())], &backup(200.0)).unwrap();
+        assert_eq!((applied.unchanged, applied.replaced), (0, 1));
+        let row = db.get(&raw.id).unwrap().unwrap();
+        assert_eq!(row.text, "Send it at six.");
+        assert!(row.extra.contains("um send it at five no six"));
+        // Found by the words that were written, not by the ones only heard.
+        assert_eq!(db.search("send six", &Filter::default(), None, 5).unwrap().total, 1);
+        assert_eq!(db.search("five", &Filter::default(), None, 5).unwrap().total, 0);
+        // And only once.
+        assert_eq!(db.apply_items(&[backed_up(styled_record())], &backup(300.0)).unwrap().unchanged, 1);
     }
 
     #[test]

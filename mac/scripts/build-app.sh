@@ -148,7 +148,8 @@ flags=(--force --options runtime)
 if [ "$kind" = "developer-id" ]; then flags+=(--timestamp); else flags+=(--timestamp=none); fi
 # Inside out: the zone program first, then the app around it. The app carries the hardened
 # runtime's camera entitlement (Flash in a Zone window); zone needs none.
-codesign "${flags[@]}" --identifier wtf.zayd.zone.mac.zone --sign "$identity" "$helper"
+# Keep the helper identifier in sync with sign-cli.sh so launchd accepts either copy.
+codesign "${flags[@]}" --identifier wtf.zayd.zone --sign "$identity" "$helper"
 codesign "${flags[@]}" --entitlements "$mac/Zone/Zone.entitlements" --sign "$identity" "$app"
 codesign --verify --deep --strict "$app"
 echo "Zone.app:  $(lipo -archs "$app/Contents/MacOS/Zone")"

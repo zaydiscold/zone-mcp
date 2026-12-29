@@ -35,16 +35,19 @@ public struct DaemonObservation: Equatable, Sendable {
     public var loginItemPID: Int?
     /// True when launchd has the old login item loaded, running or not.
     public var loginItemLoaded: Bool
+    /// Someone asked zone to stop (`zone stop`) since it was last started.
+    public var stoppedOnPurpose: Bool
     /// The app's own copy of the program.
     public var stableBinary: String
 
-    public init(running: Bool, pid: Int? = nil, childPID: Int? = nil, program: String? = nil, loginItemPID: Int? = nil, loginItemLoaded: Bool = false, stableBinary: String) {
+    public init(running: Bool, pid: Int? = nil, childPID: Int? = nil, program: String? = nil, loginItemPID: Int? = nil, loginItemLoaded: Bool = false, stoppedOnPurpose: Bool = false, stableBinary: String) {
         self.running = running
         self.pid = pid
         self.childPID = childPID
         self.program = program
         self.loginItemPID = loginItemPID
         self.loginItemLoaded = loginItemLoaded || loginItemPID != nil
+        self.stoppedOnPurpose = stoppedOnPurpose
         self.stableBinary = stableBinary
     }
 }
@@ -56,6 +59,9 @@ public enum DaemonPlan: Equatable, Sendable {
     /// (or restart) its zone. Starting the app's own now would make launchd's fail, and
     /// launchd would then try again every ten seconds for ever.
     case waitForLoginItem
+    /// Nothing is running because it was stopped on purpose: leave it so until the person
+    /// starts it again.
+    case stayStopped
     /// Something is running: leave it be, and remember whose it is.
     case attach(DaemonOwner)
 }
@@ -63,6 +69,7 @@ public enum DaemonPlan: Equatable, Sendable {
 public enum DaemonPlanner {
     public static func plan(_ seen: DaemonObservation) -> DaemonPlan {
         guard seen.running else {
+            if seen.stoppedOnPurpose { return .stayStopped }
             return seen.loginItemLoaded && seen.childPID == nil ? .waitForLoginItem : .start
         }
         if let pid = seen.pid, pid == seen.childPID {

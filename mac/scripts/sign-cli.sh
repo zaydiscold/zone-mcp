@@ -63,6 +63,7 @@ zone="$work/stage/zone"
 [ -n "$version" ] || version="$("$zone" --version | awk '{print $2}')"
 
 echo "== Signing zone $version as $identity"
+# Keep the helper identifier in sync with build-app.sh so launchd accepts either copy.
 codesign --force --options runtime --timestamp --identifier wtf.zayd.zone --sign "$identity" "$zone"
 codesign --verify --strict -vv "$zone"
 

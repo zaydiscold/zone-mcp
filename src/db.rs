@@ -7,6 +7,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, Savepoint, Transaction, TransactionBehavior, params, params_from_iter, types::Value as Sql};
+use serde_json::Value as Json;
 use sha2::{Digest, Sha256};
 
 use crate::item::{Carrier, Item, word_count};
@@ -15,7 +16,22 @@ use crate::scope::Scope;
 
 const SCHEMA_VERSION: i64 = 1;
 
-const SCHEMA: &str = r#"
+/// The trigger that keeps a word index current when an item's words change. The guard matters:
+/// `UPDATE OF` fires for a column that is named in the statement, changed or not, and a resend
+/// names them all. Without it every such write took the item out of the index and put it back.
+macro_rules! index_update_trigger {
+    ($index:literal) => {
+        concat!(
+            "CREATE TRIGGER IF NOT EXISTS ", $index, "_update AFTER UPDATE OF text, title ON items\n",
+            "WHEN old.text IS NOT new.text OR old.title IS NOT new.title BEGIN\n",
+            "    INSERT INTO ", $index, " (", $index, ", rowid, text, title) VALUES ('delete', old.n, old.text, old.title);\n",
+            "    INSERT INTO ", $index, " (rowid, text, title) VALUES (new.n, new.text, new.title);\n",
+            "END;\n"
+        )
+    };
+}
+
+const SCHEMA: &str = concat!(r#"
 CREATE TABLE IF NOT EXISTS items (
     n            INTEGER PRIMARY KEY,
     id           TEXT NOT NULL UNIQUE,
@@ -39,6 +55,9 @@ CREATE TABLE IF NOT EXISTS items (
 );
 CREATE INDEX IF NOT EXISTS items_created ON items (created_at, n);
 CREATE INDEX IF NOT EXISTS items_kind_created ON items (kind, created_at);
+-- Everything the counts and statistics read, so they never touch the rows (whose words can run
+-- to a megabyte). Added after zone 0.1.5; an older zone opening the library keeps it current.
+CREATE INDEX IF NOT EXISTS items_live ON items (kind, source, created_at, duration_s, words, processed_at, device_id) WHERE deleted = 0;
 
 CREATE VIRTUAL TABLE IF NOT EXISTS items_fts USING fts5(
     text, title,
@@ -51,10 +70,7 @@ END;
 CREATE TRIGGER IF NOT EXISTS items_fts_delete AFTER DELETE ON items BEGIN
     INSERT INTO items_fts (items_fts, rowid, text, title) VALUES ('delete', old.n, old.text, old.title);
 END;
-CREATE TRIGGER IF NOT EXISTS items_fts_update AFTER UPDATE OF text, title ON items BEGIN
-    INSERT INTO items_fts (items_fts, rowid, text, title) VALUES ('delete', old.n, old.text, old.title);
-    INSERT INTO items_fts (rowid, text, title) VALUES (new.n, new.text, new.title);
-END;
+"#, index_update_trigger!("items_fts"), r#"
 
 CREATE TABLE IF NOT EXISTS devices (
     endpoint_id    TEXT PRIMARY KEY,
@@ -148,7 +164,7 @@ CREATE TABLE IF NOT EXISTS recordings (
     updated_at  REAL NOT NULL,
     PRIMARY KEY (id, complete)
 );
-"#;
+"#);
 
 /// Columns added to tables that libraries made by an earlier zone already have. Each is added
 /// when missing, with no default that an older zone would need to know about: an older zone
@@ -712,6 +728,37 @@ impl Write<'_> {
     }
 }
 
+/// The longest id an item may have (see item.rs).
+const MAX_LIVE_ID_LEN: usize = 128;
+
+/// True for text that can be the id of an item in a phone's list of what it still has.
+pub fn is_live_id(id: &str) -> bool {
+    !id.trim().is_empty() && id.len() <= MAX_LIVE_ID_LEN
+}
+
+/// Makes every commit from here on wait until it is on the disk itself. On macOS an ordinary
+/// fsync stops at the drive's own cache, which a power cut empties; `fullfsync` goes through it
+/// (F_FULLFSYNC). It means nothing on other systems, where fsync already does.
+///
+/// SQLite answers a setting it does not take with silence, so both are read back.
+fn sync_through(conn: &Connection) -> Result<()> {
+    conn.pragma_update(None, "synchronous", "FULL")?;
+    conn.pragma_update(None, "fullfsync", "ON")?;
+    let read = |name: &str| conn.pragma_query_value(None, name, |row| row.get::<_, i64>(0));
+    let (synchronous, fullfsync) = (read("synchronous")?, read("fullfsync")?);
+    if (synchronous, fullfsync) != (2, 1) {
+        bail!("SQLite kept synchronous at {synchronous} and fullfsync at {fullfsync}");
+    }
+    Ok(())
+}
+
+/// Undoes [`sync_through`]. Both settings are tried even when the first fails.
+fn sync_as_usual(conn: &Connection) -> Result<()> {
+    let fullfsync = conn.pragma_update(None, "fullfsync", "OFF");
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    Ok(fullfsync?)
+}
+
 impl Db {
     /// Opens the library in the data directory, creating both when missing.
     pub fn open_default() -> Result<Db> {
@@ -749,6 +796,9 @@ impl Db {
         // WAL lets the daemon write while `zone mcp` and the command line read.
         let _mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
+        // A checkpoint moves acknowledged items out of the WAL and then reuses it, whichever
+        // write set it off. On macOS only F_FULLFSYNC makes sure they reached the disk first.
+        conn.pragma_update(None, "checkpoint_fullfsync", "ON")?;
         // Keep the WAL file bounded on checkpoints so it does not outgrow the library itself.
         conn.pragma_update(None, "journal_size_limit", 4 * 1024 * 1024)?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
@@ -770,6 +820,10 @@ impl Db {
         if let Err(error) = add_stem_index(&conn) {
             // Search still works without it, on the plain index alone.
             crate::warn!("library: could not add the stemmed search index: {error:#}");
+        }
+        if let Err(error) = guard_index_triggers(&conn) {
+            // The triggers it has are right, only slower.
+            crate::warn!("library: could not update the search index triggers: {error:#}");
         }
         let db = Db { conn, atomic: false };
         if db.meta_get("database_id")?.is_none() {
@@ -835,6 +889,12 @@ impl Db {
     /// True when the bundled SQLite has FTS5 and the search index answers a query.
     pub fn fts_available(&self) -> bool {
         self.conn.query_row("SELECT count(*) FROM items_fts WHERE items_fts MATCH '\"zone\"'", [], |row| row.get::<_, i64>(0)).is_ok()
+    }
+
+    /// Changes when another connection (another program, or another handle in this one) commits
+    /// to the library. This connection's own writes do not move it.
+    pub fn data_version(&self) -> Result<i64> {
+        Ok(self.conn.query_row("PRAGMA data_version", [], |row| row.get(0))?)
     }
 
     pub fn sqlite_version(&self) -> String {
@@ -922,13 +982,26 @@ impl Db {
     /// [`Db::apply_items_noting`], syncing the commit to disk before returning so a power cut
     /// right after an `ack` cannot lose a batch the phone will not resend.
     pub fn apply_items_durable(&mut self, items: &[Item], delivery: &Delivery<'_>) -> Result<(Applied, Vec<usize>)> {
-        let toggle = self.conn.is_autocommit();
-        if toggle {
-            let _ = self.conn.pragma_update(None, "synchronous", "FULL");
+        self.durably(|db| db.apply_items_noting_sealed(items, delivery, None))
+    }
+
+    /// Runs `work` with its commits synced through to the disk itself, and goes back to the
+    /// ordinary setting afterwards whatever became of it. When the sync cannot be turned on,
+    /// `work` never runs: the caller must not acknowledge what may not be on disk.
+    ///
+    /// Inside a transaction that is already open this changes nothing (SQLite does not allow
+    /// it there): whoever opened that transaction commits it.
+    fn durably<T>(&mut self, work: impl FnOnce(&mut Db) -> Result<T>) -> Result<T> {
+        if !self.conn.is_autocommit() {
+            return work(self);
         }
-        let outcome = self.apply_items_noting_sealed(items, delivery, None);
-        if toggle {
-            let _ = self.conn.pragma_update(None, "synchronous", "NORMAL");
+        let outcome = match sync_through(&self.conn) {
+            Ok(()) => work(self),
+            Err(error) => Err(error.context("cannot make the library sync its writes to disk")),
+        };
+        if let Err(error) = sync_as_usual(&self.conn) {
+            // Later writes are then only slower than they need to be.
+            crate::warn!("library: writes keep syncing through to the disk: {error:#}");
         }
         outcome
     }
@@ -956,7 +1029,7 @@ impl Db {
     }
 
     /// Reconciles authoritative live ID sets per kind (`note`, `meeting`) sent by a phone,
-    /// marking stale ghost copies deleted on disk with `PRAGMA synchronous = FULL`.
+    /// marking stale ghost copies deleted, synced to disk (see [`Db::durably`]).
     /// Dictations and clips are never pruned here because phones keep rolling windows for them.
     pub fn reconcile_live_ids_durable(
         &mut self,
@@ -964,18 +1037,12 @@ impl Db {
         kinds: &std::collections::BTreeMap<String, Vec<String>>,
         now: f64,
     ) -> Result<usize> {
-        let toggle = self.conn.is_autocommit();
-        if toggle {
-            let _ = self.conn.pragma_update(None, "synchronous", "FULL");
-        }
-        let outcome = self.reconcile_live_ids(device_id, kinds, now);
-        if toggle {
-            let _ = self.conn.pragma_update(None, "synchronous", "NORMAL");
-        }
-        outcome
+        self.durably(|db| db.reconcile_live_ids(device_id, kinds, now))
     }
 
     /// Reconciles live IDs inside one transaction. Returns how many stale items were removed.
+    /// A list holding anything that is not an id is refused whole, before anything is read or
+    /// written: what is missing from the list gets deleted, so a damaged one must do nothing.
     pub fn reconcile_live_ids(
         &mut self,
         device_id: Option<&str>,
@@ -986,6 +1053,12 @@ impl Db {
         const DROP: &str = "UPDATE items SET deleted = 1, text = '', title = NULL, extra = '{}', words = 0, \
              updated_at = CASE WHEN updated_at < ?2 THEN ?2 ELSE updated_at END, received_at = ?2 \
              WHERE id = ?1 AND deleted = 0";
+
+        for (kind, live_ids) in kinds {
+            if let Some(at) = live_ids.iter().position(|id| !is_live_id(id)) {
+                bail!("the list of live {kind} ids is damaged at position {at}, so nothing was reconciled");
+            }
+        }
 
         let tx = self.write()?;
         // A phone that never said its id is still a phone: counted by its endpoint.
@@ -1004,30 +1077,21 @@ impl Db {
             if !AUTHORITATIVE.contains(&kind.as_str()) {
                 continue;
             }
-            let live_set: std::collections::HashSet<String> = live_ids
-                .iter()
-                .map(|id| id.trim().to_ascii_uppercase())
-                .filter(|id| !id.is_empty())
-                .collect();
+            let live_set: std::collections::HashSet<String> = live_ids.iter().map(|id| id.trim().to_ascii_uppercase()).collect();
 
-            let stored_ids: Vec<String> = match (device_id, include_unattributed) {
-                (Some(pid), true) => {
-                    let mut stmt = tx.prepare_cached(
-                        "SELECT id FROM items WHERE kind = ?1 AND deleted = 0 AND (device_id = ?2 OR device_id IS NULL)",
-                    )?;
-                    stmt.query_map(params![kind, pid], |row| row.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?
-                }
-                (Some(pid), false) => {
-                    let mut stmt = tx.prepare_cached(
-                        "SELECT id FROM items WHERE kind = ?1 AND deleted = 0 AND device_id = ?2",
-                    )?;
-                    stmt.query_map(params![kind, pid], |row| row.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?
-                }
-                (None, true) => {
-                    let mut stmt = tx.prepare_cached("SELECT id FROM items WHERE kind = ?1 AND deleted = 0")?;
-                    stmt.query_map(params![kind], |row| row.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?
-                }
-                (None, false) => Vec::new(),
+            // This phone's own rows, and those no phone is recorded for while it is the only
+            // one paired. A row whose phone is known is never another phone's to delete, and
+            // neither is a meeting whose audio another phone sent.
+            let unattributed = "device_id IS NULL AND NOT EXISTS (SELECT 1 FROM recordings r WHERE r.id = items.id \
+                 AND r.device_id IS NOT NULL AND r.device_id IS NOT ?2)";
+            let whose = match (device_id, include_unattributed) {
+                (Some(_), true) => format!("(device_id = ?2 OR ({unattributed}))"),
+                (Some(_), false) => "device_id = ?2".to_string(),
+                (None, _) => unattributed.to_string(),
+            };
+            let stored_ids: Vec<String> = {
+                let mut stmt = tx.prepare_cached(&format!("SELECT id FROM items WHERE kind = ?1 AND deleted = 0 AND {whose}"))?;
+                stmt.query_map(params![kind, device_id], |row| row.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?
             };
 
             for stored_id in stored_ids {
@@ -1037,16 +1101,7 @@ impl Db {
                 // Drop folded recordings belonging exclusively to a pruned voice note so its
                 // text does not resurface in History as an orphan dictation.
                 if kind == "note" {
-                    let behind: Vec<String> = {
-                        let mut stmt = tx.prepare_cached(&format!(
-                            "SELECT i.id FROM items i JOIN items note ON note.id = ?1 AND note.kind = 'note' AND note.deleted = 0 \
-                             WHERE i.deleted = 0 AND i.kind = 'dictation' AND i.source = 'note' AND {RECORDING_OF_NOTE} \
-                             AND NOT EXISTS (SELECT 1 FROM items n WHERE n.kind = 'note' AND n.deleted = 0 AND n.id <> ?1 AND {})",
-                            RECORDING_OF_NOTE.replace("note.", "n.")
-                        ))?;
-                        stmt.query_map(params![stored_id], |row| row.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?
-                    };
-                    for recording_id in behind {
+                    for recording_id in recordings_behind(&tx, &stored_id)? {
                         tx.execute(DROP, params![recording_id, now])?;
                     }
                 }
@@ -1890,7 +1945,7 @@ impl Db {
         let mut unfolded = filter.clone();
         unfolded.fold_note_recordings = false;
         let (clause, args) = filter_sql(&unfolded);
-        let sql = format!("SELECT count(*) FROM items i WHERE {clause} AND {FOLDED_RECORDING}");
+        let sql = format!("SELECT count(*) FROM items i WHERE {clause} AND {}", folded_recording());
         Ok(self.conn.query_row(&sql, params_from_iter(args), |row| row.get(0))?)
     }
 
@@ -1912,15 +1967,7 @@ impl Db {
             // The recordings this note alone keeps folded away. They hold the same words, so
             // they go with it: otherwise removing a note would bring its words back into
             // view as a dictation, for the page, for agents and in exports.
-            let behind: Vec<String> = {
-                let mut statement = tx.prepare_cached(&format!(
-                    "SELECT i.id FROM items i JOIN items note ON note.id = ?1 AND note.kind = 'note' AND note.deleted = 0 \
-                     WHERE i.deleted = 0 AND i.kind = 'dictation' AND i.source = 'note' AND {RECORDING_OF_NOTE} \
-                     AND NOT EXISTS (SELECT 1 FROM items n WHERE n.kind = 'note' AND n.deleted = 0 AND n.id <> ?1 AND {})",
-                    RECORDING_OF_NOTE.replace("note.", "n.")
-                ))?;
-                statement.query_map(params![id], |row| row.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?
-            };
+            let behind = recordings_behind(&tx, &id)?;
             if tx.execute(KEEP, params![id, now, None::<String>])? == 1 {
                 tx.execute(DROP, params![id])?;
                 for recording in behind {
@@ -2115,9 +2162,20 @@ impl Db {
     /// Appends one event to the feed and drops the ones beyond the newest [`EVENTS_KEPT`].
     /// `data` is a JSON object of names and counts. Returns the event's number.
     pub fn add_event(&self, at: f64, event: &str, data: &str) -> Result<i64> {
-        self.writer()?.execute("INSERT INTO events (at, event, data) VALUES (?1, ?2, ?3)", params![at, event, data])?;
-        let seq = self.conn.last_insert_rowid();
-        self.writer()?.execute("DELETE FROM events WHERE seq <= ?1", params![seq - EVENTS_KEPT])?;
+        let append = |conn: &Connection| -> rusqlite::Result<i64> {
+            conn.prepare_cached("INSERT INTO events (at, event, data) VALUES (?1, ?2, ?3)")?.execute(params![at, event, data])?;
+            let seq = conn.last_insert_rowid();
+            conn.prepare_cached("DELETE FROM events WHERE seq <= ?1")?.execute(params![seq - EVENTS_KEPT])?;
+            Ok(seq)
+        };
+        let conn = self.writer()?;
+        if !conn.is_autocommit() {
+            return Ok(append(conn)?);
+        }
+        // One commit for both, not one each.
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        let seq = append(&tx)?;
+        tx.commit()?;
         Ok(seq)
     }
 
@@ -2213,10 +2271,13 @@ fn stored_flash_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredFlash> {
 }
 
 fn apply_one(tx: &Connection, item: &Item, delivery: &Delivery<'_>, sealed_at: Option<f64>, applied: &mut Applied) -> Result<()> {
+    // Prepared once and kept: a backup folder brings the whole library through here each time.
     let stored = tx
-        .query_row(
+        .prepare_cached(
             "SELECT updated_at, deleted, kind, source, created_at, text, title, duration_s, engine, status, extra, rev \
              FROM items WHERE id = ?1",
+        )?
+        .query_row(
             params![item.id],
             |row| {
                 Ok(StoredContent {
@@ -2251,7 +2312,10 @@ fn apply_one(tx: &Connection, item: &Item, delivery: &Delivery<'_>, sealed_at: O
     // the version they removed or an older one. Two things end that: the phone deleting the
     // item (then it is simply deleted), and a newer edit of it (then it is back, as the phone
     // now has it).
-    let removed_version: Option<f64> = tx.query_row("SELECT item_updated_at FROM removed WHERE id = ?1", params![item.id], |row| row.get(0)).optional()?;
+    let removed_version: Option<f64> = tx
+        .prepare_cached("SELECT item_updated_at FROM removed WHERE id = ?1")?
+        .query_row(params![item.id], |row| row.get(0))
+        .optional()?;
     let mut comes_back = false;
     if let Some(version) = removed_version {
         let supersedes =
@@ -2280,30 +2344,30 @@ fn apply_one(tx: &Connection, item: &Item, delivery: &Delivery<'_>, sealed_at: O
     match decision {
         Decision::Keep => applied.kept_newer += 1,
         Decision::Insert => {
-            tx.execute(
+            tx.prepare_cached(
                 "INSERT INTO items (id, kind, source, created_at, updated_at, text, title, duration_s, engine, status, \
                  extra, rev, deleted, device_id, carrier, received_at, words) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
-                params![
-                    item.id,
-                    item.kind,
-                    item.source,
-                    item.created_at,
-                    item.updated_at,
-                    item.text,
-                    item.title,
-                    item.duration_s,
-                    item.engine,
-                    item.status,
-                    item.extra,
-                    item.rev,
-                    item.deleted as i64,
-                    delivery.device_id,
-                    delivery.carrier.as_str(),
-                    delivery.received_at,
-                    word_count(&item.text),
-                ],
-            )?;
+            )?
+            .execute(params![
+                item.id,
+                item.kind,
+                item.source,
+                item.created_at,
+                item.updated_at,
+                item.text,
+                item.title,
+                item.duration_s,
+                item.engine,
+                item.status,
+                item.extra,
+                item.rev,
+                item.deleted as i64,
+                delivery.device_id,
+                delivery.carrier.as_str(),
+                delivery.received_at,
+                word_count(&item.text),
+            ])?;
             applied.inserted += 1;
             if item.deleted {
                 applied.deletions += 1;
@@ -2316,47 +2380,47 @@ fn apply_one(tx: &Connection, item: &Item, delivery: &Delivery<'_>, sealed_at: O
                 // An item first read from a backup folder learns which phone it is from when
                 // that phone sends it.
                 if let Some(device_id) = delivery.device_id {
-                    tx.execute("UPDATE items SET device_id = ?2 WHERE id = ?1 AND device_id IS NULL", params![item.id, device_id])?;
+                    tx.prepare_cached("UPDATE items SET device_id = ?2 WHERE id = ?1 AND device_id IS NULL")?.execute(params![item.id, device_id])?;
                 }
                 applied.unchanged += 1;
                 return Ok(());
             }
             if item.deleted {
                 // Keep the row and what kind of thing it was. Drop the words.
-                tx.execute(
+                tx.prepare_cached(
                     "UPDATE items SET deleted = 1, text = '', title = NULL, extra = '{}', words = 0, rev = ?2, \
                      updated_at = ?3, device_id = coalesce(?4, device_id), carrier = ?5, received_at = ?6 WHERE id = ?1",
-                    params![item.id, item.rev, item.updated_at, delivery.device_id, delivery.carrier.as_str(), delivery.received_at],
-                )?;
+                )?
+                .execute(params![item.id, item.rev, item.updated_at, delivery.device_id, delivery.carrier.as_str(), delivery.received_at])?;
                 applied.deletions += 1;
                 if !stored.deleted {
                     applied.removed += 1;
                 }
             } else {
                 // processed_at is the computer's own note about the item and survives.
-                tx.execute(
+                tx.prepare_cached(
                     "UPDATE items SET kind = ?2, source = ?3, created_at = ?4, updated_at = ?5, text = ?6, title = ?7, \
                      duration_s = ?8, engine = ?9, status = ?10, extra = ?11, rev = ?12, deleted = 0, \
                      device_id = coalesce(?13, device_id), carrier = ?14, received_at = ?15, words = ?16 WHERE id = ?1",
-                    params![
-                        item.id,
-                        item.kind,
-                        item.source,
-                        item.created_at,
-                        item.updated_at,
-                        item.text,
-                        item.title,
-                        item.duration_s,
-                        item.engine,
-                        item.status,
-                        item.extra,
-                        item.rev,
-                        delivery.device_id,
-                        delivery.carrier.as_str(),
-                        delivery.received_at,
-                        word_count(&item.text),
-                    ],
-                )?;
+                )?
+                .execute(params![
+                    item.id,
+                    item.kind,
+                    item.source,
+                    item.created_at,
+                    item.updated_at,
+                    item.text,
+                    item.title,
+                    item.duration_s,
+                    item.engine,
+                    item.status,
+                    item.extra,
+                    item.rev,
+                    delivery.device_id,
+                    delivery.carrier.as_str(),
+                    delivery.received_at,
+                    word_count(&item.text),
+                ])?;
             }
             applied.replaced += 1;
         }
@@ -2416,8 +2480,30 @@ impl StoredContent {
             && self.duration_s == item.duration_s
             && self.engine == item.engine
             && self.status == item.status
-            && self.extra == item.extra
+            && same_json_text(&self.extra, &item.extra)
             && (item.rev.is_none() || self.rev == item.rev)
+    }
+}
+
+/// True when two JSON texts say the same thing. Each carrier writes `extra` its own way: the
+/// phone sorts its keys and writes a whole number as `2`, the backup reader writes `2.0`.
+fn same_json_text(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    match (serde_json::from_str(a), serde_json::from_str(b)) {
+        (Ok(a), Ok(b)) => same_json(&a, &b),
+        _ => false,
+    }
+}
+
+/// [`Json`] equality, with numbers compared by value: to serde_json `2` and `2.0` differ.
+fn same_json(a: &Json, b: &Json) -> bool {
+    match (a, b) {
+        (Json::Number(x), Json::Number(y)) => x == y || ((x.is_f64() || y.is_f64()) && x.as_f64() == y.as_f64()),
+        (Json::Array(x), Json::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(x, y)| same_json(x, y)),
+        (Json::Object(x), Json::Object(y)) => x.len() == y.len() && x.iter().all(|(key, x)| y.get(key).is_some_and(|y| same_json(x, y))),
+        _ => a == b,
     }
 }
 
@@ -2462,7 +2548,7 @@ fn filter_sql(filter: &Filter) -> (String, Vec<Sql>) {
         None => {}
     }
     if filter.fold_note_recordings {
-        clause.push_str(&format!(" AND NOT {FOLDED_RECORDING}"));
+        clause.push_str(&format!(" AND NOT {}", folded_recording()));
     }
     scope_sql(&filter.scope, &mut clause, &mut args);
     (clause, args)
@@ -2471,25 +2557,77 @@ fn filter_sql(filter: &Filter) -> (String, Vec<Sql>) {
 /// The name chosen for this computer (`zone name`, the page's Settings).
 const SETTING_COMPUTER_NAME: &str = "computer_name";
 
-/// True for the recording behind a voice note that is itself in the library (see
-/// [`Filter::fold_note_recordings`]). The note is saved when the recording ends, so it is
-/// looked for from just before the recording began until two minutes after it ended.
-const FOLDED_RECORDING: &str = "(i.kind = 'dictation' AND i.source = 'note' AND EXISTS (SELECT 1 FROM items n WHERE n.kind = 'note' \
-     AND n.deleted = 0 AND n.created_at >= i.created_at - 5 AND n.created_at <= i.created_at + coalesce(i.duration_s, 0) + 120))";
-
-/// The same window as [`FOLDED_RECORDING`], between a recording `i` and one note `note`. The
-/// last part says the same thing again in a way the index on `created_at` can use (no
-/// recording runs longer than a day), so that looking for a note's recording does not read
-/// every dictation in a large library.
+/// Whether a recording `i` and one note `note` belong together by the clock. The note is saved
+/// when the recording ends, so it is looked for from just before the recording began until two
+/// minutes after it ended. The last part says the same thing again in a way the index on
+/// `created_at` can use (no recording runs longer than a day), so that looking for a note's
+/// recording does not read every dictation in a large library.
+///
+/// The clock alone never decides: two phones can record at the same time. Every use of this
+/// goes with [`owned_by`] or [`may_be_owned_by`].
 const RECORDING_OF_NOTE: &str = "note.created_at >= i.created_at - 5 AND note.created_at <= i.created_at + coalesce(i.duration_s, 0) + 120 \
      AND i.created_at BETWEEN note.created_at - 86520 AND note.created_at + 5";
+
+/// The only phone the library knows, whether it is paired now or an item names it. Empty when it
+/// knows none, and NULL when it knows several. Depends on nothing in the query around it, so
+/// SQLite works it out once.
+const ONLY_PHONE: &str = "(SELECT CASE WHEN min(phone) IS max(phone) THEN coalesce(min(phone), '') END FROM \
+     (SELECT coalesce(phone_id, endpoint_id) AS phone FROM devices UNION ALL SELECT device_id FROM items WHERE deleted = 0))";
+
+/// True when the recording `i` is from the same phone as the row `note`: both say the same one,
+/// or one does not say (a backup folder never does) and there is no other phone it could be.
+/// When that cannot be told this is not true, and the recording is left alone.
+fn owned_by(note: &str) -> String {
+    let named = format!("coalesce(i.device_id, {note}.device_id, '')");
+    format!(
+        "(i.device_id = {note}.device_id OR ((i.device_id IS NULL OR {note}.device_id IS NULL) AND ({named} = '' OR {ONLY_PHONE} IN ('', {named})) \
+         AND {ONLY_PHONE} IS NOT NULL))"
+    )
+}
+
+/// True unless the recording `i` and the row `note` are known to be from different phones: what
+/// it takes for another note to keep a recording from being removed.
+fn may_be_owned_by(note: &str) -> String {
+    format!("(i.device_id = {note}.device_id OR i.device_id IS NULL OR {note}.device_id IS NULL)")
+}
+
+/// No live note but `except` could stand for the recording `i`.
+fn no_other_note(except: &str) -> String {
+    format!(
+        "NOT EXISTS (SELECT 1 FROM items n WHERE n.kind = 'note' AND n.deleted = 0 AND n.id <> {except} AND {} AND {})",
+        RECORDING_OF_NOTE.replace("note.", "n."),
+        may_be_owned_by("n")
+    )
+}
+
+/// True for the recording behind a voice note that is itself in the library (see
+/// [`Filter::fold_note_recordings`]).
+fn folded_recording() -> String {
+    format!(
+        "(i.kind = 'dictation' AND i.source = 'note' AND EXISTS (SELECT 1 FROM items n WHERE n.kind = 'note' AND n.deleted = 0 \
+         AND n.created_at >= i.created_at - 5 AND n.created_at <= i.created_at + coalesce(i.duration_s, 0) + 120 AND {}))",
+        owned_by("n")
+    )
+}
+
+/// The recordings that go when a live note goes: from the note's own phone, and with no other
+/// note that could stand for them.
+fn recordings_behind(tx: &Connection, note_id: &str) -> Result<Vec<String>> {
+    let mut statement = tx.prepare_cached(&format!(
+        "SELECT i.id FROM items note CROSS JOIN items i WHERE note.id = ?1 AND note.kind = 'note' AND note.deleted = 0 \
+         AND i.deleted = 0 AND i.kind = 'dictation' AND i.source = 'note' AND {RECORDING_OF_NOTE} AND {} AND {}",
+        owned_by("note"),
+        no_other_note("?1")
+    ))?;
+    Ok(statement.query_map(params![note_id], |row| row.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?)
+}
 
 /// A second word index that reads words by their stem (Porter), so `harbors`, `meetings` and
 /// `planned` find `harbor`, `meeting` and `plan`. Added after zone 0.1.3, beside the plain
 /// index rather than in place of it: an older zone opening the library keeps its own index
 /// and queries, and its writes keep this one current through the triggers, which SQLite runs
 /// whichever program writes. Porter is built into every FTS5, so an older zone can run them.
-const STEM_INDEX: &str = r#"
+const STEM_INDEX: &str = concat!(r#"
 CREATE VIRTUAL TABLE items_stem USING fts5(
     text, title,
     content='items', content_rowid='n',
@@ -2501,12 +2639,34 @@ END;
 CREATE TRIGGER items_stem_delete AFTER DELETE ON items BEGIN
     INSERT INTO items_stem (items_stem, rowid, text, title) VALUES ('delete', old.n, old.text, old.title);
 END;
-CREATE TRIGGER items_stem_update AFTER UPDATE OF text, title ON items BEGIN
-    INSERT INTO items_stem (items_stem, rowid, text, title) VALUES ('delete', old.n, old.text, old.title);
-    INSERT INTO items_stem (rowid, text, title) VALUES (new.n, new.text, new.title);
-END;
+"#, index_update_trigger!("items_stem"), r#"
 INSERT INTO items_stem (items_stem) VALUES ('rebuild');
-"#;
+"#);
+
+/// Gives a library made by an earlier zone the guarded triggers of [`index_update_trigger`]:
+/// `IF NOT EXISTS` leaves the ones it has as they are. The swap is one transaction that holds
+/// the write lock, so no item is written while an index has no trigger.
+fn guard_index_triggers(conn: &Connection) -> Result<()> {
+    const TRIGGERS: [(&str, &str); 2] =
+        [("items_fts_update", index_update_trigger!("items_fts")), ("items_stem_update", index_update_trigger!("items_stem"))];
+    let unguarded = |conn: &Connection, name: &str| -> rusqlite::Result<bool> {
+        let sql: Option<String> =
+            conn.query_row("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?1", params![name], |row| row.get(0)).optional()?;
+        Ok(sql.is_some_and(|sql| !sql.contains("WHEN old.text IS NOT new.text")))
+    };
+    if !(unguarded(conn, TRIGGERS[0].0)? || unguarded(conn, TRIGGERS[1].0)?) {
+        return Ok(());
+    }
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    for (name, create) in TRIGGERS {
+        // Asked again under the lock: another program opening the library may have done it.
+        if unguarded(&tx, name)? {
+            tx.execute_batch(&format!("DROP TRIGGER {name};\n{create}"))?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
 
 /// Adds [`STEM_INDEX`] to a library that does not have it, filled from every item, in one
 /// transaction that holds the write lock: no item can be written between the index being made
@@ -2562,8 +2722,11 @@ fn add_missing_columns(conn: &Connection) -> Result<()> {
 /// were new, so the item is in the library and among the removed at once, where Put back
 /// does nothing. Looked at every time the library is opened, written only when there is
 /// something to put right.
+///
+/// Every query starts from `removed`, which is short, and looks its items up. CROSS JOIN is how
+/// SQLite is told to keep that order: left to itself it can read every live item instead.
 fn settle_removed(conn: &Connection) -> Result<()> {
-    const BOTH: &str = "FROM removed r JOIN items i ON i.id = r.id WHERE i.deleted = 0";
+    const BOTH: &str = "FROM removed r CROSS JOIN items i ON i.id = r.id WHERE i.deleted = 0";
     let both: i64 = conn.query_row(&format!("SELECT count(*) {BOTH}"), [], |row| row.get(0))?;
     let orphans: i64 = conn.query_row(
         "SELECT count(*) FROM removed r WHERE r.with_note IS NOT NULL AND NOT EXISTS (SELECT 1 FROM removed n WHERE n.id = r.with_note)",
@@ -2573,11 +2736,13 @@ fn settle_removed(conn: &Connection) -> Result<()> {
     // zone 0.1.3 removed a note and left the recording behind it in view, as a dictation with
     // the same words. Those recordings go with their note now, as they do when a note is
     // removed today (see [`Db::remove_items`]).
+    // `removed` does not say which phone the note was from. The note's own row still does.
     let stray = format!(
-        "FROM items i JOIN removed note ON note.kind = 'note' AND {RECORDING_OF_NOTE} \
-         WHERE i.deleted = 0 AND i.kind = 'dictation' AND i.source = 'note' \
-         AND NOT EXISTS (SELECT 1 FROM items n WHERE n.kind = 'note' AND n.deleted = 0 AND {})",
-        RECORDING_OF_NOTE.replace("note.", "n.")
+        "FROM removed note CROSS JOIN items owner ON owner.id = note.id CROSS JOIN items i \
+         WHERE note.kind = 'note' AND {RECORDING_OF_NOTE} AND {} \
+         AND i.deleted = 0 AND i.kind = 'dictation' AND i.source = 'note' AND {}",
+        owned_by("owner"),
+        no_other_note("note.id")
     );
     let strays: i64 = conn.query_row(&format!("SELECT count(*) {stray}"), [], |row| row.get(0))?;
     if both == 0 && orphans == 0 && strays == 0 {
@@ -2585,7 +2750,7 @@ fn settle_removed(conn: &Connection) -> Result<()> {
     }
     let tx = conn.unchecked_transaction()?;
     // Edited on the phone since it was removed: it is back, as the phone now has it.
-    tx.execute("DELETE FROM removed WHERE id IN (SELECT r.id FROM removed r JOIN items i ON i.id = r.id WHERE i.deleted = 0 AND i.updated_at > r.item_updated_at)", [])?;
+    tx.execute("DELETE FROM removed WHERE id IN (SELECT r.id FROM removed r CROSS JOIN items i ON i.id = r.id WHERE i.deleted = 0 AND i.updated_at > r.item_updated_at)", [])?;
     // The same version, or an older one: the person removed it, and it stays removed.
     tx.execute(
         "UPDATE items SET deleted = 1, text = '', title = NULL, extra = '{}', words = 0 WHERE deleted = 0 AND id IN (SELECT id FROM removed)",
@@ -3781,6 +3946,7 @@ mod tests {
             assert_eq!(db.search("lantern", &Filter::default(), None, 5).unwrap().total, 1);
             // The stemmed index was added and filled from what was there.
             assert_eq!(db.stem_table(), "items_stem");
+            assert!(["items_fts_update", "items_stem_update"].iter().all(|name| trigger_sql(&db, name).contains("WHEN old.text IS NOT new.text")));
             assert_eq!(db.search_wide("lanterns", &Filter::default(), None, 5, 0, BROADEN_BELOW).unwrap().hits[0].row.id, "OLD-1");
             let device = db.device("ep-old").unwrap().unwrap();
             assert_eq!((device.label().as_str(), device.items_received, device.nickname.clone(), device.appearance.clone()), ("iPhone", 3, None, None));
@@ -4062,5 +4228,268 @@ mod tests {
         manifest.insert("note".to_string(), vec!["NOTE-FROM-B".into()]);
         assert_eq!(db.reconcile_live_ids_durable(None, &manifest, 90.0).unwrap(), 0);
         assert!(!db.get("NOTE-FROM-A").unwrap().unwrap().deleted, "Phone A's note must survive Phone B's reconcile");
+    }
+
+    fn from_phone(phone: Option<&str>, now: f64) -> Delivery<'_> {
+        Delivery { carrier: if phone.is_some() { Carrier::Link } else { Carrier::Backup }, device_id: phone, received_at: now }
+    }
+
+    fn voice_note(id: &str, at: f64) -> Item {
+        Item { kind: "note".into(), source: None, created_at: at, duration_s: None, ..item(id, at, "saffron") }
+    }
+
+    fn note_recording(id: &str, at: f64) -> Item {
+        Item { source: Some("note".into()), created_at: at, duration_s: Some(20.0), ..item(id, at, "saffron") }
+    }
+
+    fn live_ids(db: &Db, fold_note_recordings: bool) -> Vec<String> {
+        let mut ids: Vec<String> = db
+            .list(&Filter { fold_note_recordings, ..Default::default() }, Order::Oldest, 50, None)
+            .unwrap()
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    fn notes_left(ids: &[&str]) -> std::collections::BTreeMap<String, Vec<String>> {
+        [("note".to_string(), ids.iter().map(|id| id.to_string()).collect())].into()
+    }
+
+    /// Two phones recording a voice note in the same minute.
+    fn two_phones_at_once(db: &mut Db) {
+        db.apply_items(&[note_recording("REC-A", 1000.0), voice_note("NOTE-A", 1021.0)], &from_phone(Some("A"), 1.0)).unwrap();
+        db.apply_items(&[note_recording("REC-B", 1002.0)], &from_phone(Some("B"), 1.0)).unwrap();
+    }
+
+    #[test]
+    fn a_note_never_hides_or_deletes_another_phones_recording() {
+        let both = ["REC-B"];
+        // Removed on this computer's page.
+        let mut db = Db::open_in_memory().unwrap();
+        two_phones_at_once(&mut db);
+        assert_eq!(live_ids(&db, true), ["NOTE-A", "REC-B"], "only phone A's recording is behind phone A's note");
+        assert_eq!(db.count_folded(&Filter { fold_note_recordings: true, ..Default::default() }).unwrap(), 1);
+        db.remove_items(&["NOTE-A".to_string()], 100.0).unwrap();
+        assert_eq!(live_ids(&db, false), both);
+        assert_eq!(db.restore_items(&["NOTE-A".to_string()]).unwrap(), ["NOTE-A"]);
+        assert_eq!(live_ids(&db, false), ["NOTE-A", "REC-A", "REC-B"]);
+
+        // Deleted on the phone, and noticed by reconcile.
+        assert_eq!(db.reconcile_live_ids_durable(Some("A"), &notes_left(&[]), 200.0).unwrap(), 1);
+        assert_eq!(live_ids(&db, false), both);
+    }
+
+    #[test]
+    fn another_phones_note_does_not_keep_a_recording_whose_own_note_is_gone() {
+        let mut db = Db::open_in_memory().unwrap();
+        two_phones_at_once(&mut db);
+        db.apply_items(&[voice_note("NOTE-B", 1023.0)], &from_phone(Some("B"), 1.0)).unwrap();
+        db.remove_items(&["NOTE-A".to_string()], 100.0).unwrap();
+        assert_eq!(live_ids(&db, false), ["NOTE-B", "REC-B"]);
+    }
+
+    #[test]
+    fn a_recording_whose_phone_cannot_be_told_is_kept() {
+        // A backup folder does not say which phone it is from, and two phones are known.
+        for how in ["remove", "reconcile"] {
+            let mut db = Db::open_in_memory().unwrap();
+            db.apply_items(&[note_recording("REC-?", 1000.0)], &from_phone(None, 1.0)).unwrap();
+            db.apply_items(&[voice_note("NOTE-A", 1021.0)], &from_phone(Some("A"), 1.0)).unwrap();
+            // One phone so far: the recording can only be its own, and is folded.
+            assert_eq!(live_ids(&db, true), ["NOTE-A"]);
+            db.apply_items(&[item("OTHER-B", 9000.0, "elsewhere")], &from_phone(Some("B"), 1.0)).unwrap();
+            assert_eq!(live_ids(&db, true), ["NOTE-A", "OTHER-B", "REC-?"], "in view, not hidden behind a note it may not belong to");
+            if how == "remove" {
+                db.remove_items(&["NOTE-A".to_string()], 100.0).unwrap();
+            } else {
+                assert_eq!(db.reconcile_live_ids_durable(Some("A"), &notes_left(&[]), 100.0).unwrap(), 1);
+            }
+            assert_eq!(live_ids(&db, false), ["OTHER-B", "REC-?"], "{how}");
+        }
+
+        // The other phone is only paired, and has sent nothing yet: it counts too.
+        let mut db = Db::open_in_memory().unwrap();
+        db.execute_for_tests("INSERT INTO devices (endpoint_id, phone_id, name, paired_at) VALUES ('ep-a', 'A', 'A', 1.0), ('ep-b', NULL, 'B', 1.0);").unwrap();
+        db.apply_items(&[note_recording("REC-?", 1000.0)], &from_phone(None, 1.0)).unwrap();
+        db.apply_items(&[voice_note("NOTE-A", 1021.0)], &from_phone(Some("A"), 1.0)).unwrap();
+        db.remove_items(&["NOTE-A".to_string()], 100.0).unwrap();
+        assert_eq!(live_ids(&db, false), ["REC-?"]);
+    }
+
+    #[test]
+    fn with_one_phone_a_recording_from_a_backup_goes_with_its_note() {
+        // Either of the two can be the one that came from the backup folder.
+        for (note_from, recording_from) in [(Some("A"), None), (None, Some("A")), (None, None)] {
+            let mut db = Db::open_in_memory().unwrap();
+            db.apply_items(&[voice_note("NOTE", 1021.0)], &from_phone(note_from, 1.0)).unwrap();
+            db.apply_items(&[note_recording("REC", 1000.0)], &from_phone(recording_from, 1.0)).unwrap();
+            assert_eq!(live_ids(&db, true), ["NOTE"]);
+            db.remove_items(&["NOTE".to_string()], 100.0).unwrap();
+            assert!(live_ids(&db, false).is_empty(), "note {note_from:?}, recording {recording_from:?}");
+        }
+    }
+
+    #[test]
+    fn a_phone_that_never_said_its_id_cannot_prune_a_phone_that_did() {
+        let mut db = Db::open_in_memory().unwrap();
+        db.execute_for_tests("INSERT INTO devices (endpoint_id, name, paired_at) VALUES ('ep-b', 'B', 1.0);").unwrap();
+        // Phone A is not paired any more. Its items stayed, as unpairing leaves them.
+        db.apply_items(&[voice_note("NOTE-A", 1021.0)], &from_phone(Some("A"), 1.0)).unwrap();
+        db.apply_items(&[voice_note("NOTE-?", 5000.0)], &from_phone(None, 1.0)).unwrap();
+        assert_eq!(db.reconcile_live_ids_durable(None, &notes_left(&[]), 100.0).unwrap(), 1);
+        assert_eq!(live_ids(&db, false), ["NOTE-A"]);
+    }
+
+    #[test]
+    fn opening_a_library_never_settles_another_phones_recording() {
+        for (recording_from, stays) in [(Some("B"), true), (None, true), (Some("A"), false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("zone.sqlite");
+            {
+                let mut db = Db::open(&path).unwrap();
+                db.apply_items(&[voice_note("NOTE-A", 1021.0)], &from_phone(Some("A"), 1.0)).unwrap();
+                db.apply_items(&[item("OTHER-B", 9000.0, "elsewhere")], &from_phone(Some("B"), 1.0)).unwrap();
+                db.remove_items(&["NOTE-A".to_string()], 100.0).unwrap();
+                // As zone 0.1.3 left it: the note gone and a recording of that minute in view.
+                db.apply_items(&[note_recording("REC", 1000.0)], &from_phone(recording_from, 1.0)).unwrap();
+            }
+            let db = Db::open(&path).unwrap();
+            assert_eq!(live_ids(&db, false).contains(&"REC".to_string()), stays, "{recording_from:?}");
+        }
+    }
+
+    #[test]
+    fn a_damaged_list_of_live_ids_changes_nothing() {
+        let mut db = Db::open_in_memory().unwrap();
+        db.apply_items(&[voice_note("NOTE-1", 10.0), voice_note("NOTE-2", 5000.0)], &link(1.0)).unwrap();
+        for bad in ["", "  \t", &"X".repeat(129)] {
+            // The list before it is sound, and still nothing of it is acted on.
+            let kinds = [("meeting".to_string(), vec![]), ("note".to_string(), vec!["NOTE-1".to_string(), bad.to_string()])].into();
+            assert!(db.reconcile_live_ids_durable(Some("PHONE"), &kinds, 50.0).is_err());
+            assert_eq!(live_ids(&db, false), ["NOTE-1", "NOTE-2"]);
+        }
+        // An empty list is a real answer: the phone has none left.
+        assert_eq!(db.reconcile_live_ids_durable(Some("PHONE"), &notes_left(&[]), 60.0).unwrap(), 2);
+    }
+
+    /// `(synchronous, fullfsync)` as SQLite has them now.
+    fn sync_settings(db: &Db) -> (i64, i64) {
+        let read = |name: &str| db.conn.pragma_query_value(None, name, |row| row.get(0)).unwrap();
+        (read("synchronous"), read("fullfsync"))
+    }
+
+    #[test]
+    fn a_link_commit_is_synced_through_and_the_setting_goes_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Db::open(&dir.path().join("zone.sqlite")).unwrap();
+        assert_eq!(sync_settings(&db), (1, 0));
+        assert_eq!(db.durably(|db| Ok(sync_settings(db))).unwrap(), (2, 1));
+        assert_eq!(sync_settings(&db), (1, 0));
+        // Also when the work fails, whichever way it does.
+        assert!(db.durably(|_| -> Result<()> { bail!("no") }).is_err());
+        assert_eq!(sync_settings(&db), (1, 0));
+        db.apply_items_durable(&[voice_note("NOTE", 10.0)], &link(1.0)).unwrap();
+        assert!(db.reconcile_live_ids_durable(Some("PHONE"), &notes_left(&[""]), 5.0).is_err());
+        assert_eq!(db.reconcile_live_ids_durable(Some("PHONE"), &notes_left(&[]), 5.0).unwrap(), 1);
+        assert_eq!(sync_settings(&db), (1, 0));
+    }
+
+    #[test]
+    fn numbers_and_key_order_do_not_make_extra_differ() {
+        for (a, b) in [
+            (r#"{"a":1,"b":[2,{"c":3.0}]}"#, r#"{"b":[2.0,{"c":3}],"a":1.0}"#),
+            (r#"{"t":1794516200.25}"#, r#"{ "t": 1.79451620025e9 }"#),
+        ] {
+            assert!(same_json_text(a, b), "{a} {b}");
+        }
+        for (a, b) in [
+            (r#"{"a":1}"#, r#"{"a":2}"#),
+            (r#"{"a":1}"#, r#"{"a":"1"}"#),
+            (r#"{"a":1}"#, r#"{"a":1,"b":null}"#),
+            (r#"{"a":null}"#, r#"{"b":null}"#),
+            ("[1,2]", "[2,1]"),
+            // Neighbors above 2^53, which are one number as floating point.
+            ("9007199254740993", "9007199254740992"),
+            ("not json", "{}"),
+        ] {
+            assert!(!same_json_text(a, b), "{a} {b}");
+        }
+    }
+
+    fn trigger_sql(db: &Db, name: &str) -> String {
+        db.conn.query_row("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?1", params![name], |row| row.get(0)).unwrap()
+    }
+
+    #[test]
+    fn a_library_with_the_old_index_triggers_gets_the_guarded_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("zone.sqlite");
+        let made = {
+            let db = Db::open(&path).unwrap();
+            let made = ["items_fts_update", "items_stem_update"].map(|name| trigger_sql(&db, name));
+            for index in ["items_fts", "items_stem"] {
+                db.execute_for_tests(&format!(
+                    "DROP TRIGGER {index}_update; CREATE TRIGGER {index}_update AFTER UPDATE OF text, title ON items BEGIN \
+                     INSERT INTO {index} ({index}, rowid, text, title) VALUES ('delete', old.n, old.text, old.title); \
+                     INSERT INTO {index} (rowid, text, title) VALUES (new.n, new.text, new.title); END;"
+                ))
+                .unwrap();
+            }
+            made
+        };
+        let mut db = Db::open(&path).unwrap();
+        assert_eq!(["items_fts_update", "items_stem_update"].map(|name| trigger_sql(&db, name)), made);
+
+        // Changed words are found and the old ones are not, in both indexes.
+        db.apply_items(&[item("A", 1.0, "amber lantern")], &link(1.0)).unwrap();
+        db.apply_items(&[item("A", 2.0, "cedar boards")], &link(2.0)).unwrap();
+        for index in ["items_fts", "items_stem"] {
+            let hits = |word: &str| -> i64 {
+                db.conn.query_row(&format!("SELECT count(*) FROM {index} WHERE {index} MATCH ?1"), params![word], |row| row.get(0)).unwrap()
+            };
+            assert_eq!((hits("lantern"), hits("cedar")), (0, 1), "{index}");
+        }
+        // A write that names the text and leaves it as it was does not touch the index.
+        let index_writes = |db: &Db| -> i64 { db.conn.query_row("SELECT total_changes()", [], |row| row.get(0)).unwrap() };
+        let before = index_writes(&db);
+        db.execute_for_tests("UPDATE items SET text = text, title = title, status = 'offered' WHERE id = 'A';").unwrap();
+        assert_eq!(index_writes(&db) - before, 1, "the row alone");
+        assert!(db.integrity_ok().unwrap());
+    }
+
+    #[test]
+    fn an_event_and_the_trimming_of_old_ones_are_one_commit() {
+        let db = Db::open_in_memory().unwrap();
+        db.execute_for_tests(&format!("INSERT INTO events (seq, at, event, data) VALUES (1, 1.0, 'old', '{{}}'), ({EVENTS_KEPT}, 1.0, 'kept', '{{}}');")).unwrap();
+        // The trim fails: the event is not kept either.
+        db.execute_for_tests("CREATE TEMP TRIGGER stuck BEFORE DELETE ON events BEGIN SELECT RAISE(ABORT, 'stuck'); END;").unwrap();
+        assert!(db.add_event(2.0, "new", "{}").is_err());
+        assert_eq!(db.last_event_seq().unwrap(), EVENTS_KEPT);
+        db.execute_for_tests("DROP TRIGGER stuck;").unwrap();
+        assert_eq!(db.add_event(2.0, "new", "{}").unwrap(), EVENTS_KEPT + 1);
+        let left: Vec<i64> = db.conn.prepare("SELECT seq FROM events ORDER BY seq").unwrap().query_map([], |row| row.get(0)).unwrap().map(|seq| seq.unwrap()).collect();
+        assert_eq!(left, [EVENTS_KEPT, EVENTS_KEPT + 1]);
+    }
+
+    fn plan(db: &Db, sql: &str) -> String {
+        let mut statement = db.conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let blanks = vec![rusqlite::types::Null; statement.parameter_count()];
+        statement.query_map(rusqlite::params_from_iter(blanks), |row| row.get::<_, String>(3)).unwrap().map(|step| step.unwrap()).collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn counts_are_answered_from_the_index_alone() {
+        let db = Db::open_in_memory().unwrap();
+        for filter in [Filter::default(), Filter { kinds: vec!["note".into()], ..Default::default() }] {
+            let (clause, args) = filter_sql(&filter);
+            let sql = format!("SELECT i.kind, count(*) FROM items i WHERE {clause} GROUP BY i.kind");
+            let mut statement = db.conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let steps: Vec<String> = statement.query_map(rusqlite::params_from_iter(args.iter()), |row| row.get(3)).unwrap().map(|s| s.unwrap()).collect();
+            assert!(steps.iter().any(|step| step.contains("COVERING INDEX items_live")), "{steps:?}");
+        }
+        let settle = plan(&db, "SELECT count(*) FROM removed r CROSS JOIN items i ON i.id = r.id WHERE i.deleted = 0");
+        assert!(settle.starts_with("SCAN r") && settle.contains("SEARCH i USING"), "{settle}");
     }
 }

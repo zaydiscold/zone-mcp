@@ -123,7 +123,7 @@ final class ClipTests: XCTestCase {
             "clipboard off --json": CommandOutput(text: #"{"clipboard": "off", "enabled": false, "available": true}"#),
         ]))
         let has = await client.hasClips()
-        XCTAssertTrue(has)
+        XCTAssertEqual(has, true)
         let newest = try await client.latestClip()
         XCTAssertEqual(newest?.firstLine, "Gate code 4417")
         let list = try await client.clips(limit: 5)
@@ -140,7 +140,7 @@ final class ClipTests: XCTestCase {
         // Every clip command is unknown to it. The app then shows nothing about clips.
         let client = ZoneClient(runner: FakeRunner(answers: [:]))
         let has = await client.hasClips()
-        XCTAssertFalse(has)
+        XCTAssertEqual(has, false)
         do {
             _ = try await client.latestClip()
             XCTFail("an older zone has no clip command")

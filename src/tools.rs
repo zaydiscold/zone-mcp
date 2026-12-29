@@ -589,8 +589,8 @@ fn list_items(db: &mut Db, args: &Map<String, Value>, scope: &Scope) -> Result<V
     };
     let mode = TextMode::parse(opt_string(args, "include_text")?.as_deref())?;
 
-    let total = db.count(&filter)?;
     let by_kind = db.counts_by_kind_filtered(&filter)?;
+    let total: i64 = by_kind.iter().map(|(_, count)| count).sum();
     // One extra row tells whether there is a next page.
     let mut rows = db.list(&filter, order, limit + 1, cursor)?;
     let more = rows.len() > limit;

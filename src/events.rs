@@ -22,9 +22,6 @@ use crate::db::{Db, EventRow};
 use crate::paths;
 use crate::timeparse::{Bound, Clock, human_duration};
 
-/// How often `--follow` looks for new events.
-const FOLLOW_POLL: Duration = Duration::from_millis(250);
-
 /// Adds an event to the feed. `fields` is a JSON object of names and counts. The feed is a
 /// courtesy: when it cannot be written, the work it describes still stands, so a failure is
 /// logged and nothing more.
@@ -215,11 +212,145 @@ fn reader_gone() -> bool {
     false
 }
 
+/// Wait for SQLite writes and for the reader of a pipe to disconnect, even on an idle Mac.
+#[cfg(target_os = "macos")]
+mod mac {
+    use std::fs::{File, OpenOptions};
+    use std::io;
+    use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
+    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+    use std::path::{Path, PathBuf};
+    use std::ptr;
+
+    const REPLACED: u32 = libc::NOTE_DELETE | libc::NOTE_RENAME | libc::NOTE_REVOKE;
+
+    pub struct Watch {
+        queue: OwnedFd,
+        directory: File,
+        wal: Option<File>,
+        path: PathBuf,
+    }
+
+    fn add(queue: &OwnedFd, fd: RawFd, filter: i16, fflags: u32) -> io::Result<()> {
+        let change = libc::kevent {
+            ident: fd as usize,
+            filter,
+            flags: libc::EV_ADD | libc::EV_CLEAR,
+            fflags,
+            data: 0,
+            udata: ptr::null_mut(),
+        };
+        // SAFETY: one initialized change and no output buffer or timeout.
+        if unsafe { libc::kevent(queue.as_raw_fd(), &change, 1, ptr::null_mut(), 0, ptr::null()) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn vnode(queue: &OwnedFd, path: &Path) -> io::Result<File> {
+        let file = OpenOptions::new().read(true).custom_flags(libc::O_EVTONLY).open(path)?;
+        add(queue, file.as_raw_fd(), libc::EVFILT_VNODE, libc::NOTE_WRITE | REPLACED)?;
+        Ok(file)
+    }
+
+    impl Watch {
+        pub fn new(dir: &Path) -> io::Result<Self> {
+            let watch = Self::library(dir)?;
+            let stdout = io::stdout();
+            let kind = File::from(stdout.as_fd().try_clone_to_owned()?).metadata()?.file_type();
+            if kind.is_fifo() || kind.is_socket() {
+                add(&watch.queue, stdout.as_raw_fd(), libc::EVFILT_WRITE, 0)?;
+            }
+            Ok(watch)
+        }
+
+        fn library(dir: &Path) -> io::Result<Self> {
+            // SAFETY: kqueue takes no arguments and returns a new descriptor on success.
+            let fd = unsafe { libc::kqueue() };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: we own the descriptor just returned by kqueue.
+            let queue = unsafe { OwnedFd::from_raw_fd(fd) };
+            // Arm the directory first so even a WAL created while opening it wakes us.
+            let directory = vnode(&queue, dir)?;
+            let mut watch = Self { queue, directory, wal: None, path: dir.join("zone.db-wal") };
+            watch.open_wal()?;
+            Ok(watch)
+        }
+
+        fn open_wal(&mut self) -> io::Result<()> {
+            self.wal = match vnode(&self.queue, &self.path) {
+                Ok(file) => Some(file),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e),
+            };
+            Ok(())
+        }
+
+        fn next_event(&self, seconds: i64) -> io::Result<Option<libc::kevent>> {
+            let timeout = libc::timespec { tv_sec: seconds, tv_nsec: 0 };
+            let mut event = std::mem::MaybeUninit::uninit();
+            // SAFETY: no changes, space for one event, and a valid timeout.
+            let count = unsafe { libc::kevent(self.queue.as_raw_fd(), ptr::null(), 0, event.as_mut_ptr(), 1, &timeout) };
+            if count < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: only read the buffer if kevent wrote one event.
+            Ok((count == 1).then(|| unsafe { event.assume_init() }))
+        }
+
+        pub fn wait(&mut self) -> io::Result<()> {
+            let Some(event) = self.next_event(30)? else {
+                // Recover even from a missed replacement notification.
+                return self.open_wal();
+            };
+            if event.filter == libc::EVFILT_VNODE {
+                // A watch belongs to an inode. Reopen the path after a rename or unlink,
+                // or when the directory reports the creation of a missing WAL.
+                if event.fflags & REPLACED != 0 || event.ident == self.directory.as_raw_fd() as usize {
+                    self.open_wal()?;
+                }
+                // SQLite publishes the commit in shared memory just after writing the WAL.
+                // Coalesce a burst of writes before asking it for the new data version.
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn follows_a_recreated_wal() {
+        use std::fs;
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let wal = dir.path().join("zone.db-wal");
+        fs::write(&wal, b"first").unwrap();
+        let mut watch = Watch::library(dir.path()).unwrap();
+        fs::rename(&wal, dir.path().join("old")).unwrap();
+        fs::write(&wal, b"second").unwrap();
+        watch.wait().unwrap();
+        assert_eq!(watch.wal.as_ref().unwrap().metadata().unwrap().ino(), fs::metadata(&wal).unwrap().ino());
+        while watch.next_event(0).unwrap().is_some() {}
+        fs::write(&wal, b"third").unwrap();
+        let event = watch.next_event(1).unwrap().expect("missing WAL write notification");
+        let fd = event.ident;
+        assert_eq!(fd, watch.wal.as_ref().unwrap().as_raw_fd() as usize);
+        assert_ne!(event.fflags & libc::NOTE_WRITE, 0);
+    }
+}
+
 /// `zone events`
 pub fn run(options: &Options) -> Result<()> {
     let db = Db::open_default()?;
     let clock = Clock::system();
     let since = options.since.as_deref().map(|text| clock.parse(text, Bound::Start)).transpose()?;
+    // Watch before sampling the version, and sample before reading any events. A commit
+    // during the backlog then causes another read from the last printed sequence.
+    #[cfg(target_os = "macos")]
+    let mut watch = if options.follow { mac::Watch::new(&paths::data_dir()?).ok() } else { None };
+    let mut version = if options.follow { db.data_version()? } else { 0 };
     // Read before the backlog, so nothing that arrives in between is printed twice or missed.
     let top = db.last_event_seq()?;
     let backlog = if options.limit == 0 { Vec::new() } else { db.events(options.after, since, options.limit)? };
@@ -233,16 +364,31 @@ pub fn run(options: &Options) -> Result<()> {
         return Ok(());
     }
     let mut last = top.max(backlog.last().map(|row| row.seq).unwrap_or(0)).max(options.after.unwrap_or(0));
-    loop {
-        std::thread::sleep(FOLLOW_POLL);
-        if crate::out::stdout_closed() || reader_gone() {
-            return Ok(());
+    while !crate::out::stdout_closed() && !reader_gone() {
+        #[cfg(target_os = "macos")]
+        if let Some(watcher) = &mut watch {
+            match watcher.wait() {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => watch = None,
+            }
+        } else {
+            std::thread::sleep(Duration::from_secs(1));
         }
+        #[cfg(not(target_os = "macos"))]
+        std::thread::sleep(Duration::from_secs(1));
+
+        let next = db.data_version()?;
+        if next == version {
+            continue;
+        }
+        version = next;
         for row in db.events(Some(last), None, usize::MAX)? {
             last = row.seq;
             print(&row, &clock, options.json);
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]

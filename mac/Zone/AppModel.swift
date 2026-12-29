@@ -33,6 +33,8 @@ enum DaemonState: Equatable {
     case starting
     /// The login item from `zone install` is loaded and is expected to start zone.
     case waitingForLoginItem
+    /// Stopped on purpose (`zone stop`). It stays so until the person starts it again.
+    case stopped
     case running(DaemonOwner)
     case problem(String)
 }
@@ -85,8 +87,12 @@ final class AppModel {
     private(set) var otherAppConfig: McpConfig?
     /// True while the shared view is being written into every app that follows it.
     private(set) var applyingView = false
-    private(set) var pairing: PairingState = .idle
-    private(set) var syncingUntil = Date.distantPast
+    private(set) var pairing: PairingState = .idle {
+        didSet { updateClock() }
+    }
+    /// Something is arriving right now. Kept as a plain value that a timer clears, so the
+    /// menu bar icon never has to read the clock.
+    private(set) var isSyncing = false
     /// One line shown for a few seconds after an action ("Copied").
     private(set) var notice: String?
     private(set) var copiedID: String?
@@ -112,11 +118,18 @@ final class AppModel {
     /// The program the old login item starts, when there is one.
     private(set) var legacyProgram: String?
     private(set) var working: Set<String> = []
-    /// Ticks once a second so "2 min ago" stays true.
+    /// Ticks once a second so "2 min ago" stays true, while a window shows it. Nothing that
+    /// is read with every window closed may depend on it.
     private(set) var now = Date()
 
-    /// Set by the windows: while someone is looking, the app asks zone more often.
-    var watchers = 0
+    /// Set by the windows: while someone is looking, the clock runs and the app asks zone
+    /// more often.
+    var watchers = 0 {
+        didSet {
+            guard watchers != oldValue else { return }
+            updateClock()
+        }
+    }
 
     /// The search at the top of the menu.
     let search: LiveSearch
@@ -147,7 +160,27 @@ final class AppModel {
     @ObservationIgnored private var source: ActivitySource?
     @ObservationIgnored private var sourceFollowsEvents: Bool?
     @ObservationIgnored private var recordsEventsCache: (pid: Int, records: Bool)?
-    @ObservationIgnored private var timer: Timer?
+    /// Moves `now` along, only while someone is looking.
+    @ObservationIgnored private var clock: Timer?
+    /// The next look at zone. One at a time, set again after each look.
+    @ObservationIgnored private var nextLook: Timer?
+    /// True once the app is up and looks at zone by itself.
+    @ObservationIgnored private var looking = false
+    @ObservationIgnored private var syncingUntil = Date.distantPast
+    @ObservationIgnored private var syncingEnd: Timer?
+    @ObservationIgnored private let daemonFiles: DaemonFilesWatcher
+    @ObservationIgnored private let daemonExit = ProcessExitWatcher()
+    @ObservationIgnored private var lastExitedPID: Int?
+    @ObservationIgnored private var wakeObserver: NSObjectProtocol?
+    /// How many times in a row `zone status` gave no answer.
+    @ObservationIgnored private var statusFailures = 0
+    /// What this app's zone can do that it has not said yet.
+    @ObservationIgnored private var unknownFeatures: Set<Feature> = Set(Feature.allCases)
+    @ObservationIgnored private var lastFeatureLook = Date.distantPast
+    /// When zone was last started or wanted: a `zone stop` from before that is over.
+    @ObservationIgnored private var wantedSince = Date()
+    /// When the app may start its own zone again, while it waits to.
+    @ObservationIgnored private var restartDue: Date?
     @ObservationIgnored private let launched = Date()
     @ObservationIgnored private var refreshing = false
     @ObservationIgnored private var refreshQueued = false
@@ -182,6 +215,7 @@ final class AppModel {
     init(env: ZoneEnvironment, bundledBinary: URL?) {
         self.env = env
         self.bundledBinary = bundledBinary
+        self.daemonFiles = DaemonFilesWatcher(directory: env.dataDirectory)
         self.state = AppState.load(from: env.appStateFile)
         self.userPath = env.isSandbox
             ? "\(env.home.appendingPathComponent(".local/bin").path):/usr/bin:/bin"
@@ -208,12 +242,10 @@ final class AppModel {
         return nil
     }
 
-    var isSyncing: Bool { now < syncingUntil }
-
     var menuBarState: MenuBarState {
         switch daemon {
         case .problem: return .problem
-        case .checking, .starting, .waitingForLoginItem: return .stopped
+        case .checking, .starting, .waitingForLoginItem, .stopped: return .stopped
         case .running: return isSyncing ? .syncing : .idle
         }
     }
@@ -225,6 +257,7 @@ final class AppModel {
         case .checking: return "Looking"
         case .starting: return "Starting"
         case .waitingForLoginItem: return loginItemStalled ? "zone is not starting" : "Starting"
+        case .stopped: return "Stopped"
         case let .problem(message): return message
         case .running:
             if isSyncing { return "Receiving" }
@@ -236,6 +269,7 @@ final class AppModel {
     /// What the headline leaves out, a line each: the phones, how the last sync travelled,
     /// what the library holds.
     var statusDetails: [String] {
+        if daemon == .stopped { return ["zone is stopped, so your iPhone cannot reach this Mac."] }
         guard isRunning, let status else {
             return [loginItemStalled
                 ? "zone is not running, so your iPhone cannot reach this Mac."
@@ -267,15 +301,11 @@ final class AppModel {
         }
         guard FileManager.default.isExecutableFile(atPath: env.stableBinary.path) else {
             daemon = .problem("This copy of Zone is missing its zone program.")
-            startTimer()
+            startLooking()
             return
         }
 
-        zoneVersion = try? await client.version()
-        usesEvents = await client.hasEvents()
-        hasClips = await client.hasClips()
-        if hasClips { clipboardCopy = try? await client.clipboardSetting() }
-        canOpenFlash = await client.hasFlashOpen()
+        await learnFeatures()
         refreshLoginItem()
         legacyProgram = env.isSandbox ? nil : ProcessLookup.program(inLaunchAgent: env.legacyLaunchAgent)
 
@@ -286,7 +316,7 @@ final class AppModel {
             ownerCache = nil
             await refresh()
         }
-        startTimer()
+        startLooking()
 
         if env.isSandbox {
             refreshCommandLink()
@@ -313,7 +343,14 @@ final class AppModel {
         var followEvents = usesEvents
         if usesEvents, owner == .loginItem || owner == .other, let pid = status?.daemon.pid {
             if recordsEventsCache?.pid != pid {
-                recordsEventsCache = (pid, await client.daemonRecordsEvents(pid: pid))
+                if let records = await client.daemonRecordsEvents(pid: pid) {
+                    recordsEventsCache = (pid, records)
+                } else if source != nil {
+                    // No answer says nothing: keep listening as before and ask again later.
+                    return
+                } else {
+                    recordsEventsCache = nil
+                }
             }
             followEvents = recordsEventsCache?.records ?? false
         }
@@ -329,30 +366,141 @@ final class AppModel {
         }
     }
 
-    private func startTimer() {
-        timer?.invalidate()
-        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.tick() }
+    // MARK: When to look
+
+    // With every window closed the app sleeps. What wakes it is zone's own events, a change
+    // to the files its service keeps about itself, that service ending, the Mac waking up,
+    // and a look every five minutes in case all of those missed something.
+
+    /// From here on the app looks at zone by itself.
+    private func startLooking() {
+        guard !looking, !quitting else { return }
+        looking = true
+        daemonFiles.start { [weak self] in
+            Task { @MainActor in await self?.refresh() }
         }
-        RunLoop.main.add(timer, forMode: .common)
-        self.timer = timer
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.macWoke() }
+        }
+        scheduleLook()
+    }
+
+    private func macWoke() {
+        guard !quitting else { return }
+        if clock != nil { now = Date() }
+        settleSyncing()
+        Task { await refresh() }
+    }
+
+    /// Runs the clock while a window is open or a code is waiting for a phone, and not
+    /// otherwise: each tick draws again everything that shows a time.
+    private func updateClock() {
+        var wanted = watchers > 0
+        switch pairing {
+        case .loading, .waiting: wanted = true
+        default: break
+        }
+        if quitting { wanted = false }
+        if wanted, clock == nil {
+            now = Date()
+            let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+                Task { @MainActor in self?.tick() }
+            }
+            timer.tolerance = 0.1
+            RunLoop.main.add(timer, forMode: .common)
+            clock = timer
+        } else if !wanted {
+            clock?.invalidate()
+            clock = nil
+        }
+        // Someone began or stopped looking: the next look comes sooner or later than planned.
+        scheduleLook()
     }
 
     private func tick() {
+        guard clock != nil else { return }
         now = Date()
-        var interval: TimeInterval = watchers > 0 ? 3 : 15
-        if case .waiting = pairing { interval = 1 }
-        if case .starting = daemon { interval = 1 }
-        if case .waitingForLoginItem = daemon { interval = 2 }
-        if now.timeIntervalSince(lastRefresh) >= interval {
-            Task { await refresh() }
-        }
         if case let .waiting(code) = pairing, now >= code.expiry {
             pairing = .expired
         }
-        if now.timeIntervalSince(lastLocalNetworkLook) >= 300 {
-            lastLocalNetworkLook = now
-            Task { await lookAtLocalNetwork() }
+    }
+
+    /// How long after a look the next one comes, when nothing happens before.
+    private var lookInterval: TimeInterval {
+        let settled: TimeInterval = watchers > 0 ? 3 : 300
+        if statusFailures > 0 {
+            // Soon at first, to tell a hiccup from a zone that does not answer at all.
+            return statusFailures < Self.failuresThatCount ? 2 : (watchers > 0 ? 10 : 60)
+        }
+        if case .waiting = pairing { return 1 }
+        switch daemon {
+        case .starting where restartDue == nil:
+            return Date().timeIntervalSince(daemonStartedAt) < 30 ? 1 : min(settled, 15)
+        case .waitingForLoginItem:
+            // Often while launchd is about to start it, then as often as it is asked to.
+            let idle = loginItemIdleSince.map { Date().timeIntervalSince($0) } ?? 0
+            return idle < 45 ? 2 : min(settled, 20)
+        default:
+            // What this zone can do is asked again at a look, so that one comes soon.
+            return unknownFeatures.isEmpty ? settled : min(settled, 30)
+        }
+    }
+
+    private func scheduleLook() {
+        guard looking, !quitting else { return }
+        nextLook?.invalidate()
+        var due = lastRefresh.addingTimeInterval(lookInterval)
+        if statusFailures == 0, let restartDue { due = min(due, restartDue) }
+        if state.localNetworkAsked { due = min(due, lastLocalNetworkLook.addingTimeInterval(Self.localNetworkInterval)) }
+        let wait = max(0.1, due.timeIntervalSinceNow)
+        let timer = Timer(timeInterval: wait, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                // A look that is going on sets the next one when it ends.
+                guard let self, !self.refreshing else { return }
+                await self.refresh()
+            }
+        }
+        timer.tolerance = min(30, wait / 10)
+        RunLoop.main.add(timer, forMode: .common)
+        nextLook = timer
+    }
+
+    private static let localNetworkInterval: TimeInterval = 300
+    /// After this many looks in a row without an answer, zone no longer counts as running.
+    private static let failuresThatCount = 3
+
+    // MARK: What this zone can do
+
+    private enum Feature: CaseIterable {
+        case events, clips, flash, version
+    }
+
+    /// Asks this app's zone what it can do, until it has said. A question that got no answer
+    /// (a Mac busy with something else at login) is asked again at a later look, instead of
+    /// leaving clips, Flash or the events out until the app is opened again.
+    private func learnFeatures() async {
+        guard !unknownFeatures.isEmpty, Date().timeIntervalSince(lastFeatureLook) >= 30 else { return }
+        defer { lastFeatureLook = Date() }
+        for feature in Feature.allCases where unknownFeatures.contains(feature) {
+            switch feature {
+            case .events:
+                guard let answer = await client.hasEvents() else { return }
+                usesEvents = answer
+            case .clips:
+                guard let answer = await client.hasClips() else { return }
+                hasClips = answer
+                if answer {
+                    clipboardCopy = try? await client.clipboardSetting()
+                    libraryDirty = true
+                }
+            case .flash:
+                guard let answer = await client.hasFlashOpen() else { return }
+                canOpenFlash = answer
+            case .version:
+                guard let version = try? await client.version() else { return }
+                zoneVersion = version
+            }
+            unknownFeatures.remove(feature)
         }
     }
 
@@ -364,21 +512,28 @@ final class AppModel {
             return
         }
         refreshing = true
-        defer { refreshing = false }
+        defer {
+            refreshing = false
+            lastRefresh = Date()
+            scheduleLook()
+        }
         repeat {
             refreshQueued = false
-            lastRefresh = Date()
             do {
                 let fresh = try await client.status()
+                statusFailures = 0
                 if fresh.items.total != status?.items.total { libraryDirty = true }
                 status = fresh
                 ZoneAccentStore.shared.update(fresh.look?.accentShown)
                 await supervise(fresh)
+                watchDaemonExit()
+                await learnFeatures()
                 await chooseActivitySource()
             } catch {
-                if case .checking = daemon {
-                    daemon = .problem(error.localizedDescription)
-                }
+                statusFailures += 1
+                noteStatusFailure(error)
+                // A zone that does not say how it is would keep the rest waiting too.
+                continue
             }
             let changed = libraryDirty
             if changed {
@@ -386,6 +541,8 @@ final class AppModel {
                 if let list = try? await client.recent(limit: 100) {
                     recent = list.items
                     nameKinds()
+                } else {
+                    libraryDirty = true
                 }
                 await readLatestClip()
                 await readPinned()
@@ -398,12 +555,46 @@ final class AppModel {
             }
             await watchPairing()
         } while refreshQueued
+        if looking, Date().timeIntervalSince(lastLocalNetworkLook) >= Self.localNetworkInterval {
+            lastLocalNetworkLook = Date()
+            Task { await lookAtLocalNetwork() }
+        }
+    }
+
+    /// One look without an answer is a hiccup. Several in a row are not: the icon must not go
+    /// on saying that all is well. A problem that is already shown says more than this one.
+    private func noteStatusFailure(_ error: Error) {
+        guard !quitting, daemon == .checking || statusFailures >= Self.failuresThatCount else { return }
+        if case .problem = daemon { return }
+        daemon = .problem(error.localizedDescription)
+    }
+
+    /// Hears at once when a zone that this app did not start ends. The app's own reports its
+    /// end itself (`daemonExited`), which also sets the pause before it is started again.
+    private func watchDaemonExit() {
+        var pid = isRunning ? status?.daemon.pid : nil
+        // Named by a file its successor has not written over yet: that one is gone.
+        if pid == daemonProcess.pid || pid == lastExitedPID { pid = nil }
+        daemonExit.watch(pid: pid) { [weak self] pid in
+            Task { @MainActor in await self?.otherDaemonExited(pid) }
+        }
+    }
+
+    private func otherDaemonExited(_ pid: Int) async {
+        guard !quitting, daemonExit.pid == pid else { return }
+        lastExitedPID = pid
+        daemonExit.watch(pid: nil) { _ in }
+        ownerCache = nil
+        // It may hold on to the data folder a moment longer.
+        try? await Task.sleep(for: .milliseconds(300))
+        await refresh()
     }
 
     /// Decides who runs the service: starts the app's own when nothing is running, and
     /// otherwise works out whose the running one is.
     private func supervise(_ status: StatusReport) async {
         guard !quitting else { return }
+        restartDue = nil
         var seen = DaemonObservation(
             running: status.daemon.running,
             pid: status.daemon.pid,
@@ -411,14 +602,17 @@ final class AppModel {
             stableBinary: env.stableBinary.path
         )
         if seen.running, let pid = seen.pid {
+            // Started by someone after a `zone stop`: that stop is over.
+            if let started = DaemonFiles.startedAt(pid: pid, in: env.dataDirectory) { wantedSince = max(wantedSince, started) }
             if let cached = ownerCache, cached.pid == pid {
                 daemon = .running(cached.owner)
                 return
             }
             seen.program = ProcessLookup.program(of: pid)
         }
+        seen.stoppedOnPurpose = !seen.running && StopRequest.applies(in: env.dataDirectory, since: wantedSince)
         // A test run never looks at launchd: the old login item is part of the real setup.
-        if seen.pid != seen.childPID || !seen.running, !env.isSandbox, FileManager.default.fileExists(atPath: env.legacyLaunchAgent.path) {
+        if !seen.stoppedOnPurpose, seen.pid != seen.childPID || !seen.running, !env.isSandbox, FileManager.default.fileExists(atPath: env.legacyLaunchAgent.path) {
             let agent = await Task.detached { ProcessLookup.launchdAgent(label: ZoneEnvironment.legacyLabel) }.value
             seen.loginItemPID = agent.pid
             seen.loginItemLoaded = agent.loaded
@@ -433,6 +627,10 @@ final class AppModel {
             ownerCache = nil
             daemon = .waitingForLoginItem
             await startLoginItemIfIdle()
+        case .stayStopped:
+            ownerCache = nil
+            failures = 0
+            daemon = .stopped
         case .start:
             ownerCache = nil
             startOwnDaemon()
@@ -471,10 +669,15 @@ final class AppModel {
         // A sleep in a cancelled task ends at once, so without the check it would spin.
         while !isRunning, !Task.isCancelled, Date() < deadline {
             await refresh()
-            if isRunning { break }
+            if isRunning || daemon == .stopped { break }
             try? await Task.sleep(for: .milliseconds(500))
         }
         return isRunning
+    }
+
+    /// Why something that needs zone cannot be done, after waiting for it.
+    private func notRunning(_ otherwise: String) -> ZoneError {
+        .failed(daemon == .stopped ? "zone is stopped. Click the Z in the menu bar and choose Start." : otherwise)
     }
 
     private func startOwnDaemon() {
@@ -484,6 +687,7 @@ final class AppModel {
             return
         }
         guard Date() >= nextStartAllowed else {
+            restartDue = nextStartAllowed
             daemon = failures >= 3 ? .problem("zone keeps stopping. Its log is in the data folder.") : .starting
             return
         }
@@ -499,6 +703,7 @@ final class AppModel {
             }
         } catch {
             daemon = .problem("Could not start zone: \(error.localizedDescription)")
+            restartDue = Date().addingTimeInterval(15)
         }
     }
 
@@ -514,7 +719,12 @@ final class AppModel {
     /// Stops what this app runs. Called when the app quits.
     func shutdown() {
         quitting = true
-        timer?.invalidate()
+        clock?.invalidate()
+        nextLook?.invalidate()
+        syncingEnd?.invalidate()
+        daemonFiles.stop()
+        daemonExit.watch(pid: nil) { _ in }
+        if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
         source?.stop()
         switch daemon {
         case .running(.adopted):
@@ -529,10 +739,13 @@ final class AppModel {
         }
     }
 
-    /// Starts zone again after it kept stopping, without waiting out the pause.
+    /// Starts zone again after it kept stopping or was stopped on purpose, without waiting
+    /// out the pause.
     func startAgain() {
+        wantedSince = Date()
         failures = 0
         nextStartAllowed = .distantPast
+        lastKickstart = .distantPast
         ownerCache = nil
         daemon = .starting
         Task { await refresh() }
@@ -563,6 +776,7 @@ final class AppModel {
             await Task.detached { DaemonProcess.stop(pid: pid) }.value
         }
         legacyProgram = env.isSandbox ? nil : ProcessLookup.program(inLaunchAgent: env.legacyLaunchAgent)
+        wantedSince = Date()
         ownerCache = nil
         nextStartAllowed = .distantPast
         await refresh()
@@ -593,8 +807,22 @@ final class AppModel {
     /// Says "Receiving" until then. Never shortens it: the end of one phone's sync says
     /// nothing about another that is still sending.
     private func showReceiving(until: Date) {
-        now = Date()
         syncingUntil = max(syncingUntil, until)
+        settleSyncing()
+    }
+
+    /// Sets `isSyncing` as it is now, and a timer for the moment that ends.
+    private func settleSyncing() {
+        syncingEnd?.invalidate()
+        syncingEnd = nil
+        let left = syncingUntil.timeIntervalSinceNow
+        if isSyncing != (left > 0) { isSyncing = left > 0 }
+        guard left > 0, !quitting else { return }
+        let timer = Timer(timeInterval: left, repeats: false) { [weak self] _ in
+            Task { @MainActor in self?.settleSyncing() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        syncingEnd = timer
     }
 
     /// Turns "3 items" into "3 dictations" for small arrivals, by looking at what the
@@ -778,7 +1006,7 @@ final class AppModel {
     /// zone, in which case it is that program (so the panel says what `zone mcp status`
     /// says in the terminal, and "Use this one" points an agent at the zone that runs).
     var agentsBinary: URL {
-        guard !env.isSandbox, owner == .loginItem || daemon == .waitingForLoginItem,
+        guard !env.isSandbox, owner == .loginItem || daemon == .waitingForLoginItem || daemon == .stopped,
               let legacyProgram, FileManager.default.isExecutableFile(atPath: legacyProgram)
         else { return env.stableBinary }
         return URL(fileURLWithPath: legacyProgram)
@@ -1084,7 +1312,7 @@ final class AppModel {
 
     /// The history page's address with its key, pointed at a place in the page.
     func historyLink(_ route: PageRoute) async throws -> URL {
-        guard await waitUntilRunning() else { throw ZoneError.failed("zone did not start, so the history page cannot open.") }
+        guard await waitUntilRunning() else { throw notRunning("zone did not start, so the history page cannot open.") }
         return PageRoutes.url(page: try await client.historyLink(), route: route)
     }
 
@@ -1103,7 +1331,7 @@ final class AppModel {
     /// The Flash page's address with its key, the way this zone gives it: in one step, or (an
     /// older zone) the history page first, which hands over the key, then Flash.
     func flashLink() async throws -> (url: URL, port: Int?, first: URL?) {
-        guard await waitUntilRunning() else { throw ZoneError.failed("zone did not start. Flash needs it running on this Mac to read the codes.") }
+        guard await waitUntilRunning() else { throw notRunning("zone did not start. Flash needs it running on this Mac to read the codes.") }
         if canOpenFlash {
             let url = try await client.flashLink()
             return (url, url.port, nil)
@@ -1116,7 +1344,7 @@ final class AppModel {
     /// Flash in the web browser, as before the Zone window.
     func openFlashInBrowser() {
         act("flash") { [self] in
-            guard await waitUntilRunning() else { throw ZoneError.failed("zone did not start, so Flash cannot open.") }
+            guard await waitUntilRunning() else { throw notRunning("zone did not start, so Flash cannot open.") }
             if canOpenFlash {
                 try await client.openFlash()
                 return
@@ -1366,6 +1594,7 @@ final class AppModel {
             // macOS may say no while its question is still on the screen. Look again later.
             localNetwork = nil
             lastLocalNetworkLook = Date().addingTimeInterval(-240)
+            scheduleLook()
         }
     }
 
