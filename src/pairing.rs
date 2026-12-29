@@ -1,4 +1,4 @@
-//! Pairing links: `zone://pair?v=1&n=<endpoint id>&s=<secret>&name=<computer name>&r=<relay url>`
+//! Pairing links: `zone://pair?v=1&n=<endpoint id>&s=<secret>&name=<computer name>&r=<relay url>&exp=<unix seconds>`
 //! and the QR codes that carry them.
 
 use anyhow::{Context, Result, bail};
@@ -21,6 +21,7 @@ pub struct PairLink {
     pub secret: String,
     pub name: String,
     pub relay: Option<String>,
+    pub expires_at: Option<u64>,
 }
 
 impl PairLink {
@@ -35,6 +36,9 @@ impl PairLink {
             url.push_str("&r=");
             url.push_str(&percent_encode(relay));
         }
+        if let Some(expiry) = self.expires_at {
+            url.push_str(&format!("&exp={expiry}"));
+        }
         url
     }
 
@@ -44,6 +48,7 @@ impl PairLink {
             bail!("a pairing link starts with {SCHEME_PREFIX}");
         };
         let (mut version, mut endpoint_id, mut secret, mut name, mut relay) = (None, None, None, None, None);
+        let mut expires_at = None;
         for pair in query.split('&').filter(|p| !p.is_empty()) {
             let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
             let value = percent_decode(value).with_context(|| format!("the {key} part of the pairing link is not valid"))?;
@@ -52,6 +57,7 @@ impl PairLink {
                 "n" => endpoint_id = Some(value),
                 "s" => secret = Some(value),
                 "name" => name = Some(value),
+                "exp" => expires_at = value.parse().ok(),
                 "r" => relay = Some(value).filter(|r| !r.is_empty()),
                 // Parts added by a later version are ignored.
                 _ => {}
@@ -67,7 +73,7 @@ impl PairLink {
         if secret.len() != 64 || paths::unhex(&secret).is_none() {
             bail!("the pairing secret must be 64 hexadecimal characters");
         }
-        Ok(PairLink { endpoint_id, secret, name: name.unwrap_or_default(), relay })
+        Ok(PairLink { endpoint_id, secret, name: name.unwrap_or_default(), relay, expires_at })
     }
 }
 
@@ -87,7 +93,7 @@ pub fn create_offer(db: &Db, endpoint_id: &str, name: &str, relay: Option<String
     let expires_at = db.create_offer(&secret, paths::now_unix(), OFFER_TTL_SECONDS)?;
     let id = crate::db::offer_id(&secret).context("a pairing secret is 64 hexadecimal characters")?;
     crate::events::record(db, "pair_offered", serde_json::json!({ "offer": id, "expires_at": expires_at.round(), "via": via }));
-    Ok(Offer { link: PairLink { endpoint_id: endpoint_id.to_string(), secret, name: name.to_string(), relay }, expires_at, id })
+    Ok(Offer { link: PairLink { endpoint_id: endpoint_id.to_string(), secret, name: name.to_string(), relay, expires_at: Some(expires_at as u64) }, expires_at, id })
 }
 
 /// Percent-encodes everything except unreserved characters (RFC 3986).
@@ -201,6 +207,7 @@ mod tests {
             secret: "0a".repeat(32),
             name: "Zed's MacBook Pro (caf\u{e9})".to_string(),
             relay: None,
+            expires_at: None,
         }
     }
 
@@ -241,6 +248,9 @@ mod tests {
         let db = Db::open_in_memory().unwrap();
         let offer = create_offer(&db, &"7f".repeat(32), "desk", None, "cli").unwrap();
         assert_eq!(offer.link.secret.len(), 64);
+        let url = offer.link.to_url();
+        assert!(url.ends_with(&format!("&exp={}", offer.expires_at as u64)));
+        assert_eq!(PairLink::parse(&url).unwrap(), offer.link);
         let now = paths::now_unix();
         assert!((offer.expires_at - now - OFFER_TTL_SECONDS).abs() < 5.0);
         assert_eq!(db.open_offers(now).unwrap(), 1);

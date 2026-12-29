@@ -40,14 +40,29 @@ pub struct Access {
     pub scope: Scope,
 }
 
-/// What an agent is told once, when it connects: [`INSTRUCTIONS`], and for a server with a
-/// limited view, what that view leaves out.
-pub fn instructions(scope: &Scope) -> String {
-    match scope.for_agents() {
-        Some(limit) => format!("{INSTRUCTIONS}\n\n{limit}"),
-        None => INSTRUCTIONS.to_string(),
+/// What an agent is told once, when it connects: [`INSTRUCTIONS`], without the tool that flags
+/// items on a read-only server, and for a server with a limited view, what that view leaves out.
+pub fn instructions(access: &Access) -> String {
+    let mut text = INSTRUCTIONS.to_string();
+    if access.read_only {
+        for (with, without) in FLAGGING {
+            text = text.replace(with, without);
+        }
     }
+    if let Some(limit) = access.scope.for_agents() {
+        text.push_str(&format!("\n\n{limit}"));
+    }
+    text
 }
+
+/// Where [`INSTRUCTIONS`] speaks of `mark_processed`, and what a read-only server says there.
+const FLAGGING: [(&str, &str); 2] = [
+    (
+        "list_items with unprocessed_only, then mark_processed when the person agrees. The flag is the same one the person sees as Done on their own page.",
+        "list_items with unprocessed_only. This connection is read-only and cannot flag items, so tell the person which ones you covered. They can mark them Done on their own page.",
+    ),
+    (" mark_processed sets a flag and nothing else.", ""),
+];
 
 /// What every agent is told once, when it connects.
 pub const INSTRUCTIONS: &str = "\
@@ -427,7 +442,10 @@ fn clock(args: &Map<String, Value>) -> Result<Clock> {
 /// The filter shared by list, search and stats, plus a description of the range it covers.
 /// Asking by name for a kind or a source the server does not show is an error, so the agent
 /// learns why instead of concluding there is nothing.
-fn filter(args: &Map<String, Value>, clock: &Clock, scope: &Scope) -> Result<(Filter, Value)> {
+///
+/// So is a kind or a source there is no such thing as: a misspelled filter would otherwise read
+/// as an empty library.
+fn filter(db: &Db, args: &Map<String, Value>, clock: &Clock, scope: &Scope) -> Result<(Filter, Value)> {
     let when = opt_string(args, "when")?;
     let mut moment = false;
     let mut start = match opt_string(args, "start")? {
@@ -454,7 +472,10 @@ fn filter(args: &Map<String, Value>, clock: &Clock, scope: &Scope) -> Result<(Fi
             bail!("start ({}) is not before end ({})", clock.full(s), clock.full(e));
         }
     let kinds: Vec<String> = string_list(args, "kinds")?.into_iter().map(|k| normalize_kind(&k)).collect();
-    let sources = string_list(args, "sources")?;
+    let mut sources = string_list(args, "sources")?;
+    if let Some(unknown) = kinds.iter().find(|k| !crate::scope::KINDS.contains(&k.as_str())) {
+        bail!("kinds: there is no kind \"{unknown}\". The kinds here are: {}. Leave kinds out for all of them.", scope.visible_kinds().join(", "));
+    }
     if let Some(hidden) = kinds.iter().find(|k| crate::scope::KINDS.contains(&k.as_str()) && !scope.allows_kind(k)) {
         bail!(
             "this server does not show {hidden} items: it has a limited view ({}). Leave kinds out, or tell the person this connection does not include them.",
@@ -466,6 +487,19 @@ fn filter(args: &Map<String, Value>, clock: &Clock, scope: &Scope) -> Result<(Fi
             "this server does not show items with source {hidden}: it has a limited view ({}). Tell the person this connection does not include them.",
             scope.short().unwrap_or_default()
         );
+    }
+    for source in &mut sources {
+        let lower = source.to_lowercase();
+        if SOURCES.contains(&lower.as_str()) {
+            *source = lower;
+            continue;
+        }
+        // A later Zone on the phone may name a source this zone has not heard of.
+        let own = Filter { sources: vec![source.clone()], scope: scope.clone(), ..Filter::default() };
+        if db.count(&own)? == 0 {
+            let known: Vec<&str> = SOURCES.into_iter().filter(|s| !scope.hides_source(s)).collect();
+            bail!("sources: there is no source \"{source}\". The sources here are: {}. Notes and meetings have no source: use kinds for those.", known.join(", "));
+        }
     }
     let mut range = json!({
         "when": when,
@@ -481,6 +515,9 @@ fn filter(args: &Map<String, Value>, clock: &Clock, scope: &Scope) -> Result<(Fi
     }
     Ok((Filter { start, end, kinds, sources, scope: scope.clone(), ..Filter::default() }, range))
 }
+
+/// Where a dictation can be spoken (keyboard, app, note, remote) and how a clip can be sent.
+const SOURCES: [&str; 8] = ["keyboard", "app", "note", "remote", "clipboard", "share", "shortcut", "typed"];
 
 /// Agents say "dictations", "notes", "meetings". The stored kinds are singular.
 pub fn normalize_kind(kind: &str) -> String {
@@ -539,7 +576,7 @@ fn kind_counts(rows: &[(String, i64)]) -> Value {
 
 fn list_items(db: &mut Db, args: &Map<String, Value>, scope: &Scope) -> Result<Value> {
     let clock = clock(args)?;
-    let (mut filter, range) = filter(args, &clock, scope)?;
+    let (mut filter, range) = filter(db, args, &clock, scope)?;
     filter.unprocessed_only = opt_bool(args, "unprocessed_only")?.unwrap_or(false);
     let order = match opt_string(args, "order")? {
         Some(text) => Order::parse(&text)?,
@@ -728,7 +765,7 @@ fn search_items(db: &mut Db, args: &Map<String, Value>, scope: &Scope) -> Result
         bail!("query is required: the words to look for, for example {{\"query\": \"lease renewal\"}}");
     };
     let clock = clock(args)?;
-    let (filter, range) = filter(args, &clock, scope)?;
+    let (filter, range) = filter(db, args, &clock, scope)?;
     let limit = opt_usize(args, "limit")?.unwrap_or(DEFAULT_SEARCH_LIMIT).clamp(1, MAX_SEARCH_LIMIT);
     let offset = match opt_string(args, "cursor")? {
         Some(text) => SearchCursor::decode(&text)?.0,
@@ -1098,7 +1135,7 @@ fn items_cut(out: &Value) -> bool {
 
 fn library_stats(db: &mut Db, args: &Map<String, Value>, scope: &Scope) -> Result<Value> {
     let clock = clock(args)?;
-    let (filter, range) = filter(args, &clock, scope)?;
+    let (filter, range) = filter(db, args, &clock, scope)?;
     let group_by = opt_string(args, "group_by")?.unwrap_or_else(|| "day".to_string()).to_ascii_lowercase();
     if !matches!(group_by.as_str(), "day" | "kind" | "source") {
         bail!("group_by must be day, kind or source, not \"{group_by}\"");
@@ -2045,7 +2082,7 @@ mod tests {
             assert_eq!(ask(&mut db, &view, "get_items", json!({ "ids": ["H-CLIP"] })).unwrap()["not_found"], json!(["H-CLIP"]));
             assert_eq!(ask(&mut db, &view, "mark_processed", json!({ "ids": ["H-CLIP"] })).unwrap()["updated"], 0);
             assert!(ask(&mut db, &view, "sync_status", json!({})).unwrap()["items"]["by_kind"].get("clip").is_none());
-            let told = instructions(&view.scope);
+            let told = instructions(&view);
             assert!(told.contains("clips") && told.contains("hidden"), "{told}");
         }
         // Only clips: an agent that gets what the person sends and nothing they said.
@@ -2060,9 +2097,9 @@ mod tests {
     #[test]
     fn a_limited_view_is_told_to_the_agent() {
         let access = limited(&["note", "meeting"], &["keyboard"]);
-        let told = instructions(&access.scope);
+        let told = instructions(&access);
         assert!(told.starts_with(INSTRUCTIONS) && told.contains("limited view") && told.contains("only voice notes and meeting transcripts"), "{told}");
-        assert_eq!(instructions(&Scope::default()), INSTRUCTIONS);
+        assert_eq!(instructions(&Access::default()), INSTRUCTIONS);
         let tools = super::definitions(&access);
         let list = tools.iter().find(|t| t.name == "list_items").unwrap();
         assert_eq!(list.input_schema["properties"]["kinds"]["items"]["enum"], json!(["note", "meeting"]));
@@ -2075,6 +2112,51 @@ mod tests {
         assert!(plain.iter().all(|t| !t.description.contains("limited view")));
         assert_eq!(plain[0].input_schema["properties"]["kinds"]["items"]["enum"], json!(["dictation", "note", "meeting", "clip"]));
         assert!(!told.contains('\u{2014}'));
+    }
+
+    #[test]
+    fn a_read_only_server_does_not_speak_of_flagging() {
+        for (with, _) in FLAGGING {
+            assert!(INSTRUCTIONS.contains(with), "INSTRUCTIONS no longer says: {with}");
+        }
+        let told = instructions(&Access { read_only: true, ..Access::default() });
+        assert!(!told.contains("mark_processed") && told.contains("read-only") && told.contains("unprocessed_only"), "{told}");
+        assert!(told.contains("send anything back to the phone.\n\nThis is private speech."), "{told}");
+        // With a limited view, both are said.
+        let told = instructions(&Access { read_only: true, ..limited(&["note"], &[]) });
+        assert!(!told.contains("mark_processed") && told.contains("limited view"), "{told}");
+    }
+
+    #[test]
+    fn a_kind_or_source_that_does_not_exist_is_an_error() {
+        let mut db = library();
+        let everything = Access::default();
+        let list = |db: &mut Db, access: &Access, filter: Value| super::call(db, "list_items", &args(filter), access);
+        for tool in ["list_items", "search_items", "library_stats"] {
+            let mut ask = |mut filter: Value| {
+                if tool == "search_items" {
+                    filter["query"] = json!("harbor");
+                }
+                call(&mut db, tool, &args(filter), true).map_err(|e| e.to_string())
+            };
+            let refused = ask(json!({ "kinds": ["note", "memo"] })).unwrap_err();
+            assert!(refused.contains("\"memo\"") && refused.contains("dictation, note, meeting, clip"), "{tool}: {refused}");
+            let refused = ask(json!({ "sources": ["keybord"] })).unwrap_err();
+            assert!(refused.contains("\"keybord\"") && refused.contains("keyboard, app, note"), "{tool}: {refused}");
+            // A real one that matches nothing is still an answer, in any capitals.
+            assert!(ask(json!({ "sources": ["shortcut"] })).is_ok(), "{tool}");
+            assert!(ask(json!({ "kinds": ["Notes"], "sources": [] })).is_ok(), "{tool}");
+        }
+        assert_eq!(list(&mut db, &everything, json!({ "sources": ["Keyboard"] })).unwrap()["total"], list(&mut db, &everything, json!({ "sources": ["keyboard"] })).unwrap()["total"]);
+        // A limited view names only what it shows.
+        let refused = list(&mut db, &limited(&["note"], &["keyboard"]), json!({ "kinds": ["memo"] })).unwrap_err().to_string();
+        assert!(refused.contains("are: note.") && !refused.contains("dictation"), "{refused}");
+        let refused = list(&mut db, &limited(&[], &["keyboard"]), json!({ "sources": ["memo"] })).unwrap_err().to_string();
+        assert!(refused.contains("are: app, note"), "{refused}");
+        // A source from a later Zone counts as soon as an item has it.
+        let later = make("Z-LATER", "dictation", Some("glasses"), "2026-11-11T20:00:00Z", "from the glasses");
+        db.apply_items(&[later], &Delivery { carrier: Carrier::Link, device_id: None, received_at: 9.0 }).unwrap();
+        assert_eq!(list(&mut db, &everything, json!({ "sources": ["glasses"] })).unwrap()["total"], 1);
     }
 
     #[test]

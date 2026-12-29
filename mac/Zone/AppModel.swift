@@ -70,6 +70,9 @@ final class AppModel {
     /// check of zone itself is under "zone".
     private(set) var agentTests: [String: AgentTest] = [:]
     private(set) var agentsLoaded = false
+    /// Why the last look for AI apps failed. Nil once one works. Apps found before it stay.
+    private(set) var agentScanError: String?
+    private(set) var scanningAgents = false
     private(set) var busyAgents: Set<String> = []
     var agentError: String?
     /// One plain line about the last change to an agent, when there is something to know.
@@ -786,16 +789,24 @@ final class AppModel {
     }
 
     func loadAgents() async {
-        var survey = try? await agentsClient.agents()
-        if survey == nil, agentsBinary != env.stableBinary {
-            // The other zone is too old to answer: this app's own can.
-            survey = try? await client.agents()
-        }
-        if let survey {
+        scanningAgents = true
+        do {
+            let survey: AgentSurvey
+            do {
+                survey = try await agentsClient.agents()
+            } catch where agentsBinary != env.stableBinary {
+                // The other zone is too old to answer: this app's own can.
+                survey = try await client.agents()
+            }
             agents = Agent.list(from: survey, knowsClips: hasClips)
             agentsZone = survey.zone ?? agentsBinary.path
+            agentsLoaded = true
+            agentScanError = nil
+        } catch {
+            // A look that ended because its page closed found out nothing.
+            if !Task.isCancelled { agentScanError = error.localizedDescription }
         }
-        agentsLoaded = true
+        scanningAgents = false
         // The newer commands. A zone without one answers nothing, and its part of the page
         // is left out.
         let client = agentsClient, shared = sharedView

@@ -67,7 +67,7 @@ fn skill_markdown(access: &Access) -> String {
          - `{SKILL_WORKFLOWS_URI}`: step-by-step recipes for note triage, a day's recap, search, clips and paging.\n\
          - `{SKILL_MEETINGS_URI}`: recipes for meetings (the last one, one person's words, action items, a meeting by its time) and what a transcript can and cannot tell you.\n\
          - `{SKILL_SYNC_URI}`: how items reach this computer, what never does, and what to say when something is missing.\n",
-        tools::instructions(&access.scope),
+        tools::instructions(access),
         if access.read_only {
             "This connection is read-only; list the covered note ids instead of calling `mark_processed`."
         } else {
@@ -285,6 +285,20 @@ fn off_tool() -> Tool {
     .with_annotations(annotations)
 }
 
+/// What the client is told when it connects. It hears this once, and the switch can be turned
+/// on later in the same session, so while access is off it gets the whole guidance too, with
+/// how things stand first.
+fn server_instructions(access: &Access, on: bool) -> String {
+    let guidance = tools::instructions(access);
+    if on {
+        return guidance;
+    }
+    format!(
+        "Access is currently off. {} Until then only `{OFF_TOOL}` is offered. Everything below applies once access is on.\n\n{guidance}",
+        agents::off_message()
+    )
+}
+
 impl ServerHandler for ZoneServer {
     fn get_info(&self) -> ServerConfig {
         let capabilities = ServerCapabilities::builder()
@@ -296,14 +310,13 @@ impl ServerHandler for ZoneServer {
             .enable_resources_list_changed()
             .enable_skills()
             .build();
-        let instructions = if self.agents_on() { tools::instructions(&self.access.scope) } else { agents::off_message() };
         ServerConfig::new(capabilities)
             .with_server_info(
                 Implementation::new("zone", env!("CARGO_PKG_VERSION"))
                     .with_title("Zone")
                     .with_description("The person's dictations, voice notes and meeting transcripts from the Zone iPhone app, kept on this computer."),
             )
-            .with_instructions(instructions)
+            .with_instructions(server_instructions(&self.access, self.agents_on()))
     }
 
     /// Starts the watcher that tells the client when the agents switch changes.
@@ -562,6 +575,18 @@ mod tests {
     }
 
     #[test]
+    fn the_guidance_is_given_while_access_is_off_too() {
+        for access in [Access::default(), Access { read_only: true, ..Access::default() }] {
+            let guidance = tools::instructions(&access);
+            assert_eq!(server_instructions(&access, true), guidance);
+            let off = server_instructions(&access, false);
+            assert!(off.starts_with("Access is currently off.") && off.contains(agents::HOW_TO_TURN_ON) && off.ends_with(&guidance), "{off}");
+            assert_eq!(off.contains("mark_processed"), !access.read_only);
+            assert!(!off.contains('\u{2014}'));
+        }
+    }
+
+    #[test]
     fn the_built_in_skill_is_valid_and_honours_read_only() {
         let rw = Access::default();
         let skill = built_in_skill(&rw);
@@ -597,7 +622,7 @@ mod tests {
 
         let ro = Access { read_only: true, ..Access::default() };
         let ro_md = skill_markdown(&ro);
-        assert!(ro_md.contains("read-only"));
+        assert!(ro_md.contains("read-only") && !tools::instructions(&ro).contains("mark_processed"));
         assert!(skill_workflows_markdown(&ro).contains("read-only"));
     }
 }

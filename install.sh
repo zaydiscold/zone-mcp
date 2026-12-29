@@ -111,31 +111,29 @@ main() {
     chmod 755 "$staged"
     mv -f "$staged" "$target" || { rm -f "$staged"; fail "cannot put zone in $dir"; }
 
-    say "Installed $installed_version in $target"
+    if [ -n "$updating" ]; then
+        say "Updated to ${installed_version#zone }."
+    else
+        say "Installed $installed_version in $target"
+    fi
 
-    # A zone that starts at login keeps running the old program until it is started again.
-    restarted=""
+    # A zone that starts at login is restarted here. Any other running zone notices the new
+    # program by itself (from 0.1.4 on), and `zone status` says when an older one has not.
     if [ -n "$updating" ] && [ "${ZONE_INSTALL_NO_RESTART:-}" != "1" ]; then
         case "$os" in
             Darwin)
                 plist="$HOME/Library/LaunchAgents/$LAUNCHD_LABEL.plist"
                 if [ -f "$plist" ] && grep -q -F "<string>$target</string>" "$plist" && launchctl print "gui/$(id -u)/$LAUNCHD_LABEL" >/dev/null 2>&1; then
-                    launchctl kickstart -k "gui/$(id -u)/$LAUNCHD_LABEL" >/dev/null 2>&1 && restarted="yes"
+                    launchctl kickstart -k "gui/$(id -u)/$LAUNCHD_LABEL" >/dev/null 2>&1 || say "zone could not restart itself. Run \`zone stop\`, then \`zone start\`."
                 fi
                 ;;
             Linux)
                 unit="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$SYSTEMD_UNIT"
                 if [ -f "$unit" ] && grep -q -F "$target" "$unit" && systemctl --user is-active --quiet "$SYSTEMD_UNIT" 2>/dev/null; then
-                    systemctl --user restart "$SYSTEMD_UNIT" >/dev/null 2>&1 && restarted="yes"
+                    systemctl --user restart "$SYSTEMD_UNIT" >/dev/null 2>&1 || say "zone could not restart itself. Run \`zone stop\`, then \`zone start\`."
                 fi
                 ;;
         esac
-    fi
-    if [ -n "$restarted" ]; then
-        say "Restarted zone, so the new version is the one running."
-    elif [ -n "$updating" ]; then
-        say "A zone that is running switches to the new version by itself within a minute (\`zone status\` names the version that is running)."
-        say "If it is still the old one after that, stop it and start it again."
     fi
 
     # Is the folder somewhere the shell looks for programs? (`zone update` was found there.)
@@ -144,18 +142,24 @@ main() {
         *)
             say ""
             say "$dir is not on your PATH yet, so the shell will not find \`zone\`. Add it:"
-            case "${SHELL:-}" in
-                */zsh) say "  echo 'export PATH=\"$dir:\$PATH\"' >> ~/.zshrc && exec zsh" ;;
-                */fish) say "  fish_add_path \"$dir\"" ;;
-                *) say "  echo 'export PATH=\"$dir:\$PATH\"' >> ~/.bashrc && exec bash" ;;
+            # Terminal on a Mac opens login shells: zsh reads ~/.zshrc in those too, but bash
+            # reads ~/.bash_profile and not ~/.bashrc. A Mac's own shell is zsh.
+            shell="${SHELL:-}"
+            [ -z "$shell" ] && [ "$os" = "Darwin" ] && shell="/bin/zsh"
+            case "$os:$shell" in
+                *:*/zsh) say "  echo 'export PATH=\"$dir:\$PATH\"' >> ~/.zshrc && exec zsh" ;;
+                *:*/fish) say "  fish_add_path \"$dir\"" ;;
+                Darwin:*/bash) say "  echo 'export PATH=\"$dir:\$PATH\"' >> ~/.bash_profile && exec bash -l" ;;
+                *:*/bash) say "  echo 'export PATH=\"$dir:\$PATH\"' >> ~/.bashrc && exec bash" ;;
+                *) say "  echo 'export PATH=\"$dir:\$PATH\"' >> ~/.profile && . ~/.profile" ;;
             esac
             ;;
     esac
 
-    if [ -z "${ZONE_INSTALL_UPDATING:-}" ]; then
+    if [ -z "$updating" ]; then
         say ""
         say "Next:"
-        say "  zone install    start zone every time you log in, and let your AI agents use it"
+        say "  zone install    start zone every time you log in, and connect your AI apps"
         say "  zone pair       show the code to scan with Zone on your iPhone"
         say "  zone open       see your transcriptions in the browser"
     fi

@@ -280,7 +280,13 @@ struct AgentsPage: View {
                 }
             }
             .padding(.horizontal, 8)
-            if !model.agentsLoaded {
+            if model.agentScanError != nil {
+                AgentScanTrouble(model: model)
+                    .padding(8)
+            }
+            if !model.agentsLoaded, model.agentScanError != nil {
+                EmptyView()
+            } else if !model.agentsLoaded {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
                     Text("Looking for AI apps on this Mac")
@@ -463,6 +469,36 @@ struct AgentsPage: View {
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 12)
+    }
+}
+
+/// The look for AI apps failed: why, and a button to look again. Not the same as finding none.
+struct AgentScanTrouble: View {
+    let model: AppModel
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        if let error = model.agentScanError {
+            HStack(alignment: .top, spacing: 10) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Could not check this Mac for AI apps")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(Zone.ink(scheme))
+                    Text(error)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(Zone.alarm)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 6)
+                Button(model.scanningAgents ? "Checking" : "Retry") {
+                    Task { await model.loadAgents() }
+                }
+                .buttonStyle(ZonePillButtonStyle())
+                .disabled(model.scanningAgents)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
     }
 }
 

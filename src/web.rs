@@ -1295,7 +1295,8 @@ fn status(db: &mut Db, state: &WebState) -> Result<Value> {
 }
 
 fn pair(db: &mut Db, state: &WebState) -> Result<Value> {
-    let offer = pairing::create_offer(db, &state.endpoint_id, &state.computer_name, None, "page")?;
+    let relay = crate::link::custom_relay().ok().flatten().map(|u| u.to_string());
+    let offer = pairing::create_offer(db, &state.endpoint_id, &state.computer_name, relay, "page")?;
     let url = offer.link.to_url();
     Ok(json!({
         "id": offer.id,
@@ -1720,6 +1721,8 @@ mod tests {
         let offer = json_body(route(&with_cookie(head(Method::POST, "/api/pair"), &state), &state, "n"));
         let link = pairing::PairLink::parse(offer["url"].as_str().unwrap()).unwrap();
         assert_eq!((link.endpoint_id, link.name.as_str()), ("7f".repeat(32), "desk"));
+        assert_eq!(link.relay, crate::link::custom_relay().ok().flatten().map(|u| u.to_string()));
+        assert!((link.expires_at.unwrap() as f64 - paths::now_unix() - pairing::OFFER_TTL_SECONDS).abs() < 5.0);
         assert!(offer["svg"].as_str().unwrap().starts_with("<svg"));
         assert!((offer["expires_in_s"].as_f64().unwrap() - 600.0).abs() < 5.0);
         assert_eq!(state.db.lock().unwrap().open_offers(paths::now_unix()).unwrap(), 1);

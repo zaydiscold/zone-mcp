@@ -791,6 +791,10 @@ impl Db {
         self.meta_get("database_id")?.context("the library has no id")
     }
 
+    pub(crate) fn has_paired_phones(&self) -> Result<bool> {
+        Ok(self.conn.query_row("SELECT EXISTS(SELECT 1 FROM devices)", [], |row| row.get(0))?)
+    }
+
     pub fn meta_get(&self, key: &str) -> Result<Option<String>> {
         Ok(self.conn.query_row("SELECT value FROM meta WHERE key = ?1", params![key], |row| row.get(0)).optional()?)
     }

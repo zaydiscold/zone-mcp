@@ -11,7 +11,7 @@ use crate::db::Db;
 use crate::timeparse::{Clock, human_ago, human_duration};
 use crate::{backup, events, link, pairing, paths, service, tools};
 
-const START_HINT: &str = "Start it with `zone serve`, or run `zone install` once to start it every time you log in.";
+const START_HINT: &str = "Start it with `zone start`, or run `zone install` once to start it every time you log in.";
 
 /// How often a waiting `zone pair` looks at whether a phone has used the code.
 const PAIR_POLL: std::time::Duration = std::time::Duration::from_millis(400);
@@ -89,9 +89,11 @@ pub fn pair(show_qr: Option<bool>, with_relay: bool, as_json: bool, wait: Option
     if qr {
         print!("{}", pairing::qr_terminal(&url)?);
         println!();
-        println!("In Zone on your iPhone, open Settings > Computers and scan this code.");
+        println!("In Zone on your iPhone, open Settings > Computers > Pair a computer and scan this code.");
+        println!("Or choose Paste link there and paste this:");
+    } else {
+        println!("In Zone on your iPhone, open Settings > Computers > Pair a computer, choose Paste link and paste this:");
     }
-    println!("Or paste this link into Zone:");
     println!();
     println!("  {url}");
     println!();
@@ -496,7 +498,7 @@ pub fn open(print_only: bool, flash: bool) -> Result<()> {
     let Some(daemon) = DaemonInfo::read_if_running(&dir) else {
         bail!("zone is not running, so there is no page to open.\n{START_HINT}");
     };
-    let token = std::fs::read_to_string(paths::web_token(&dir)).context("the web token is missing. Restart `zone serve`.")?;
+    let token = std::fs::read_to_string(paths::web_token(&dir)).context("the web token is missing. Run `zone stop`, then `zone start`.")?;
     let page = if flash { "flash" } else { "" };
     let url = format!("http://127.0.0.1:{}/{page}?t={}", daemon.http_port, token.trim());
     if print_only {
@@ -558,6 +560,8 @@ fn fail(name: &'static str, detail: impl Into<String>, fix: impl Into<String>) -
 /// `zone doctor`: checks the setup and says in plain words how to fix what is wrong.
 /// Returns false when something is broken (warnings alone do not count).
 pub fn doctor(as_json: bool) -> Result<bool> {
+    // Asked first: the checks open the library, which creates the file.
+    let set_up = is_set_up();
     let checks = run_checks();
     let healthy = checks.iter().all(|c| c.level != "fail");
     if as_json {
@@ -582,11 +586,42 @@ pub fn doctor(as_json: bool) -> Result<bool> {
     let problems = checks.iter().filter(|c| c.level == "fail").count();
     let notes = checks.iter().filter(|c| c.level == "warn").count();
     match (problems, notes) {
+        _ if !set_up => println!("Zone isn't set up yet. Run `zone install`."),
         (0, 0) => println!("Everything looks right."),
         (0, n) => println!("Nothing is broken. {n} {} above may be worth a look.", if n == 1 { "note" } else { "notes" }),
         (p, _) => println!("{p} {} to fix. Start with the first FAIL.", if p == 1 { "thing" } else { "things" }),
     }
     Ok(healthy)
+}
+
+/// Whether anybody has set zone up here: it is running, starts at login, or its library has a
+/// phone, an item or a backup folder. When something cannot be read the answer is yes, so that
+/// the checks get to name the problem.
+fn is_set_up() -> bool {
+    let Ok(dir) = paths::data_dir() else { return true };
+    if daemon_info::is_running(&dir) || !matches!(service::status(), Ok(service::Installed::No)) {
+        return true;
+    }
+    let database = paths::database(&dir);
+    if !database.exists() {
+        return false;
+    }
+    let Ok(db) = Db::open(&database) else { return true };
+    library_in_use(&db).unwrap_or(true)
+}
+
+/// How to get back a lost or damaged `endpoint.key`. A new one would leave every paired phone
+/// looking for a computer that no longer exists, so zone does not make one by itself.
+const IDENTITY_FIX: &str = "Restore endpoint.key from a backup of this library.\n\
+                            Without a backup: `zone stop`, move the data folder aside, `zone start`, then `zone pair` for each phone.";
+
+/// Whether this library already belongs to an identity: it recorded one, or phones paired with it.
+fn has_identity(db: &Db) -> bool {
+    matches!(db.meta_get("endpoint_id"), Ok(Some(_))) || db.devices().is_ok_and(|devices| !devices.is_empty())
+}
+
+fn library_in_use(db: &Db) -> Result<bool> {
+    Ok(db.total_items()? > 0 || !db.devices()?.is_empty() || db.meta_get("backup_folder")?.is_some())
 }
 
 /// Whether the backup folder can be read: by the daemon (which is what matters for watching)
@@ -636,26 +671,32 @@ fn backup_folder_check(db: &Db, folder: &str, daemon: Option<&DaemonInfo>, now: 
 
 /// Which AI clients on this computer can use zone, and the one command that fixes the rest.
 fn ai_clients_check() -> Check {
-    let Some(crate::clients::Summary { registered, missing, other_copy: other, unreadable }) = crate::clients::doctor_summary() else {
-        return warn("AI clients", "could not check", "Run `zone mcp status`.");
-    };
-    let mut problems = Vec::new();
-    if !missing.is_empty() {
-        problems.push(format!("installed but without zone: {}", missing.join(", ")));
+    match crate::clients::doctor_summary() {
+        Some(summary) => ai_clients_line(&summary),
+        None => warn("AI clients", "could not check", "Run `zone mcp status`."),
     }
-    if !other.is_empty() {
-        problems.push(format!("starting another copy of zone: {}", other.join(", ")));
+}
+
+/// Counts only: a computer can have dozens of places, and `zone mcp status` names each one.
+fn ai_clients_line(summary: &crate::clients::Summary) -> Check {
+    let (registered, missing, other, unreadable) = (summary.registered, summary.missing.len(), summary.other_copy.len(), summary.unreadable.len());
+    if registered + missing + other + unreadable == 0 {
+        return ok("AI clients", "none found on this computer (`zone mcp install --all` connects them once you have some)");
     }
-    if !problems.is_empty() {
-        return warn("AI clients", problems.join("; "), "Run `zone mcp install --all` to register zone with every one of them.");
+    let mut counts = vec![format!("{registered} connected")];
+    for (count, what) in [(missing, "not connected"), (other, "using another copy of zone"), (unreadable, "with settings zone cannot read")] {
+        if count > 0 {
+            counts.push(format!("{count} {what}"));
+        }
     }
-    if !unreadable.is_empty() {
-        return warn("AI clients", unreadable.join("; "), "Fix the file named above, then run `zone mcp install --all`.");
+    let detail = counts.join(", ");
+    if missing + other > 0 {
+        return warn("AI clients", detail, "`zone mcp install --all` connects them. `zone mcp status` lists each one.");
     }
-    match registered {
-        0 => ok("AI clients", "none found on this computer (zone registers with one when you run `zone mcp install --all`)"),
-        n => ok("AI clients", format!("zone is registered in {n} {}", if n == 1 { "place" } else { "places" })),
+    if unreadable > 0 {
+        return warn("AI clients", detail, "`zone mcp status` says which file and why. Fix it, then run `zone mcp install --all`.");
     }
+    ok("AI clients", format!("{detail} (`zone mcp status` lists them)"))
 }
 
 fn run_checks() -> Vec<Check> {
@@ -672,8 +713,8 @@ fn run_checks() -> Vec<Check> {
     if !dir.exists() {
         checks.push(warn(
             "Data folder",
-            format!("{} does not exist yet", dir.display()),
-            "Nothing has been set up on this computer. Run `zone serve` (or `zone install`), then `zone pair`.",
+            format!("not created yet ({})", dir.display()),
+            "`zone install` creates it.",
         ));
         return checks;
     }
@@ -697,7 +738,7 @@ fn run_checks() -> Vec<Check> {
             checks.push(fail(
                 "Library",
                 format!("{error:#}"),
-                "If the file is damaged, move zone.db aside and start `zone serve` again: the phone sends everything again to a new library.",
+                "If the file is damaged, run `zone stop`, move zone.db aside and run `zone start`. Then `zone pair`: the phone sends everything again to a new library.",
             ));
             None
         }
@@ -716,7 +757,7 @@ fn run_checks() -> Vec<Check> {
             _ => checks.push(fail(
                 "Library",
                 "SQLite reports damage in zone.db",
-                "Stop zone, move zone.db aside, start `zone serve`, then run `zone resync` so the phone sends everything again.",
+                "Run `zone stop`, move zone.db aside and run `zone start`. Then `zone pair`: the phone sends everything again to a new library.",
             )),
         }
     }
@@ -735,8 +776,10 @@ fn run_checks() -> Vec<Check> {
                 checks.push(ok("Identity key", format!("endpoint id {}", link::endpoint_id_text(&key))));
             }
         }
-        Ok(None) => checks.push(warn("Identity key", "not created yet", "It is created the first time `zone serve` runs.")),
-        Err(error) => checks.push(fail("Identity key", format!("{error:#}"), "Delete the file and start `zone serve`. Every phone must then pair again.")),
+        // zone will not start a library that has an identity without its key (link.rs).
+        Ok(None) if db.as_ref().is_some_and(has_identity) => checks.push(fail("Identity key", format!("{} is missing", key_path.display()), IDENTITY_FIX)),
+        Ok(None) => checks.push(warn("Identity key", "not created yet", "It is created the first time zone starts.")),
+        Err(error) => checks.push(fail("Identity key", format!("{error:#}"), IDENTITY_FIX)),
     }
 
     // Daemon
@@ -763,7 +806,7 @@ fn run_checks() -> Vec<Check> {
             let addr = std::net::SocketAddr::from(([127, 0, 0, 1], d.http_port));
             match std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(2)) {
                 Ok(_) => checks.push(ok("Web page", format!("http://127.0.0.1:{}/ answers (open it with `zone open`)", d.http_port))),
-                Err(error) => checks.push(fail("Web page", format!("port {} does not answer ({error})", d.http_port), "Restart zone: stop `zone serve` and start it again.")),
+                Err(error) => checks.push(fail("Web page", format!("port {} does not answer ({error})", d.http_port), "Restart zone: `zone stop`, then `zone start`.")),
             }
         }
         None => checks.push(fail("Daemon", "zone is not running, so phones cannot sync", START_HINT)),
@@ -789,7 +832,7 @@ fn run_checks() -> Vec<Check> {
                 checks.push(warn(
                     "Paired phones",
                     "none",
-                    if has_backup { "Items arrive from the backup folder only. Run `zone pair` to sync directly from the phone." } else { "Run `zone pair` and scan the code with Zone on your iPhone." },
+                    if has_backup { "Items arrive from the backup folder only. Run `zone pair` to sync directly from the phone." } else { "Run `zone pair`, then in Zone on your iPhone open Settings > Computers > Pair a computer and scan the code." },
                 ));
             }
             Ok(devices) => {
@@ -861,6 +904,39 @@ fn version_check() -> Check {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ai_clients_are_counted_and_not_listed() {
+        let names = |n: usize| (0..n).map(|i| format!("Client {i}")).collect::<Vec<_>>();
+        let line = |registered, missing, other_copy, unreadable| {
+            ai_clients_line(&crate::clients::Summary { registered, missing: names(missing), other_copy: names(other_copy), unreadable: names(unreadable) })
+        };
+        let many = line(20, 33, 1, 2);
+        assert_eq!((many.level, many.detail.as_str()), ("warn", "20 connected, 33 not connected, 1 using another copy of zone, 2 with settings zone cannot read"));
+        let fix = many.fix.unwrap();
+        assert!(fix.contains("zone mcp install --all") && fix.contains("zone mcp status"), "{fix}");
+        assert_eq!(line(3, 0, 0, 1).level, "warn");
+        let all = line(3, 0, 0, 0);
+        assert!(all.level == "ok" && all.detail.starts_with("3 connected (`zone mcp status`"), "{}", all.detail);
+        assert!(line(0, 0, 0, 0).detail.starts_with("none found"));
+    }
+
+    #[test]
+    fn an_empty_library_is_not_a_setup() {
+        let folder = tempfile::tempdir().unwrap();
+        let db = Db::open(&paths::database(folder.path())).unwrap();
+        assert!(!library_in_use(&db).unwrap());
+        assert!(!has_identity(&db));
+        db.meta_set("endpoint_id", &"7f".repeat(32)).unwrap();
+        assert!(has_identity(&db));
+        db.meta_set("backup_folder", "/somewhere").unwrap();
+        assert!(library_in_use(&db).unwrap());
+    }
+
+    #[test]
+    fn the_hint_starts_zone_in_the_background() {
+        assert!(START_HINT.contains("`zone start`") && !START_HINT.contains("zone serve"));
+    }
 
     #[test]
     fn a_zone_left_running_after_an_update_is_named() {

@@ -169,7 +169,7 @@ private struct WelcomeStep: View {
             HStack(spacing: 12) {
                 point("lock", "End to end encrypted")
                 point("person.crop.circle.badge.xmark", "No account, no server")
-                point("sparkles", "Works with 20 AI apps")
+                point("sparkles", "Works with 23 AI apps")
             }
             .padding(.top, 28)
             Spacer(minLength: 0)
@@ -244,18 +244,6 @@ private struct PhoneStep: View {
                     title: "Get Zone on your iPhone",
                     detail: "Zone is a free dictation keyboard and app. Everything it hears is turned into text on the phone itself."
                 )
-                HStack(alignment: .top, spacing: 10) {
-                    Image(systemName: "info.circle")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(Zone.accentText(scheme))
-                        .padding(.top, 1)
-                    Text("Pairing with a computer arrives with Zone's next update, under Settings > Computers. Until then, the backup folder works with the Zone on the App Store today: choose it under Settings in the menu bar.")
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(Zone.ink(scheme))
-                        .lineSpacing(2.5)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .zoneCard(padding: 14)
                 Button {
                     if let url = URL(string: WelcomeView.appStore) { model.open(url) }
                 } label: {
@@ -316,8 +304,14 @@ private struct AgentsStep: View {
                 }
             }
             .frame(width: 290, alignment: .leading)
-            AgentsPanel(model: model, wide: true)
-                .frame(width: 360)
+            VStack(alignment: .leading, spacing: 12) {
+                AgentScanTrouble(model: model)
+                // Without a first answer the panel has nothing to show but its spinner.
+                if model.agentsLoaded || model.agentScanError == nil {
+                    AgentsPanel(model: model, wide: true)
+                }
+            }
+            .frame(width: 360)
         }
         .padding(.horizontal, 48)
         .task { await model.loadAgents() }

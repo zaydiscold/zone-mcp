@@ -685,6 +685,17 @@ impl Launch {
         self.args.iter().any(|a| a == "--read-only")
     }
 
+    /// The data folder this entry names, when it names one.
+    fn home(&self) -> Option<&str> {
+        self.env.iter().find(|(key, _)| key == paths::ENV_HOME).map(|(_, value)| value.as_str())
+    }
+
+    /// Whether an entry already does what this one would: the same program, arguments and data
+    /// folder. Any other variables in it are the person's own.
+    fn starts_like(&self, wanted: &Launch) -> bool {
+        self.command == wanted.command && self.args == wanted.args && self.home() == wanted.home()
+    }
+
     /// True when this entry starts a zone server, whichever copy of zone it is: every one is
     /// started as `zone mcp ...`.
     pub fn is_zone_server(&self) -> bool {
@@ -893,12 +904,105 @@ pub fn read_entry(target: &Target, env: &Env) -> Found {
                 Err(problem) => Found::Unreadable(format!("{} {problem}", env.show(&target.path))),
             }
         }
-        Format::Toml => toml::registration(&text).map(Found::Present).unwrap_or(Found::Absent),
+        Format::Toml => match toml::registration(&text) {
+            Ok(Some(launch)) => Found::Present(launch),
+            Ok(None) => Found::Absent,
+            Err(problem) => Found::Unreadable(format!("{} {problem}", env.show(&target.path))),
+        },
         Format::Yaml(key, _) => match yaml::get(&text, key, SERVER_NAME) {
             Some(fields) => Found::Present(Launch::from_yaml(&fields).unwrap_or(Launch { command: String::new(), args: Vec::new(), env: Vec::new() })),
             None => Found::Absent,
         },
     }
+}
+
+/// Zone's entry in a JSON file set to `launch`. One that is there already keeps everything the
+/// person put in it (`disabled`, a list of allowed tools, their own variables, comments): only
+/// the program, its arguments and `ZONE_HOME` change, and what the client's style needs is
+/// added where it is missing. Returns None when nothing changes.
+fn with_json_entry(text: &str, path: &[&str], launch: &Launch, style: Style) -> Result<Option<String>, jsonc::Problem> {
+    let wanted = launch.json_entry(style);
+    let existing = match jsonc::get(text, path)? {
+        Some(entry) if Launch::from_json(&entry).is_some_and(|found| !found.command.is_empty()) => entry,
+        // Nothing there, or something that starts no program.
+        _ => return jsonc::set(text, path, &wanted),
+    };
+    let env_key = if style == Style::OpenCode { "environment" } else { "env" };
+    let at = |rest: &[&'static str]| -> Vec<String> { path.iter().chain(rest).map(|key| key.to_string()).collect() };
+    let mut now = text.to_string();
+    let set = |now: &mut String, rest: &[&'static str], value: &Value| -> Result<(), jsonc::Problem> {
+        let full = at(rest);
+        let full: Vec<&str> = full.iter().map(String::as_str).collect();
+        if let Some(changed) = jsonc::set(now, &full, value)? {
+            *now = changed;
+        }
+        Ok(())
+    };
+    // Zed's older shape keeps the variables inside `command`, which is about to be replaced.
+    let env = existing.get(env_key).or_else(|| existing["command"].get("env")).filter(|env| env.is_object());
+    for key in ["type", "command", "args", "enabled", "tools"] {
+        if let Some(value) = wanted.get(key)
+            && (matches!(key, "command" | "args") || existing.get(key).is_none())
+        {
+            set(&mut now, &[key], value)?;
+        }
+    }
+    match (env, launch.home()) {
+        (Some(env), home) => {
+            if existing.get(env_key) != Some(env) {
+                set(&mut now, &[env_key], env)?;
+            }
+            if let Some(home) = home {
+                set(&mut now, &[env_key, paths::ENV_HOME], &json!(home))?;
+            } else {
+                let full = at(&[env_key, paths::ENV_HOME]);
+                let full: Vec<&str> = full.iter().map(String::as_str).collect();
+                if let Some(changed) = jsonc::remove(&now, &full)? {
+                    now = changed;
+                }
+            }
+        }
+        (None, _) => {
+            if let Some(env) = wanted.get(env_key) {
+                set(&mut now, &[env_key], env)?;
+            }
+        }
+    }
+    Ok((now != text).then_some(now))
+}
+
+/// The fields for zone's entry in a YAML file: what `launch` needs, with the switches, numbers,
+/// plain words and variables the person has in the entry kept.
+fn kept_yaml_fields(existing: Option<Vec<(String, Yaml)>>, launch: &Launch, style: Style) -> Vec<(String, Yaml)> {
+    let mut fields: Vec<(String, Yaml)> = launch.yaml_fields(style).into_iter().map(|(key, value)| (key.to_string(), value)).collect();
+    let existing = existing.unwrap_or_default();
+    if Launch::from_yaml(&existing).is_none_or(|found| found.command.is_empty()) {
+        return fields;
+    }
+    let env_key = if style == Style::Goose { "envs" } else { "env" };
+    for (key, value) in existing {
+        let mine = fields.iter().position(|(name, _)| *name == key);
+        match value {
+            _ if matches!(key.as_str(), "command" | "cmd" | "args") => {}
+            Yaml::Map(theirs) if key == env_key => {
+                let mut env: Vec<(String, String)> = theirs.into_iter().filter(|(name, _)| name != paths::ENV_HOME).collect();
+                env.extend(launch.env.iter().cloned());
+                match mine {
+                    Some(index) => fields[index].1 = Yaml::Map(env),
+                    None if env.is_empty() => {}
+                    None => fields.push((key, Yaml::Map(env))),
+                }
+            }
+            Yaml::Bool(_) | Yaml::Int(_) | Yaml::Str(_) if mine.is_some() => fields[mine.unwrap_or_default()].1 = value,
+            Yaml::Bool(_) | Yaml::Int(_) => fields.push((key, value)),
+            // Written back in quotes, so only what is a string without them too.
+            Yaml::Str(ref words) if words.starts_with(|c: char| c.is_alphabetic() || c == '/') && !matches!(words.as_str(), "null" | "Null" | "NULL") => {
+                fields.push((key, value));
+            }
+            _ => {}
+        }
+    }
+    fields
 }
 
 /// Writes zone's entry into a target's file. Returns false when it was already exactly so.
@@ -909,10 +1013,14 @@ fn write_entry(target: &Target, launch: &Launch, env: &Env) -> Result<bool> {
         Format::Json(keys, style) => {
             let mut path: Vec<&str> = keys.to_vec();
             path.push(SERVER_NAME);
-            jsonc::set(&text, &path, &launch.json_entry(style)).map_err(|problem| anyhow::anyhow!("{shown} {problem}, so zone will not change it"))?
+            with_json_entry(&text, &path, launch, style).map_err(|problem| anyhow::anyhow!("{shown} {problem}, so zone will not change it"))?
         }
-        Format::Toml => toml::with_zone(&text, launch),
-        Format::Yaml(key, style) => yaml::set(&text, key, SERVER_NAME, &launch.yaml_fields(style)).map_err(|why| anyhow::anyhow!("in {shown}, {why}"))?,
+        Format::Toml => toml::with_zone(&text, launch).map_err(|problem| anyhow::anyhow!("{shown} {problem}, so zone will not change it"))?,
+        Format::Yaml(key, style) => {
+            let fields = kept_yaml_fields(yaml::get(&text, key, SERVER_NAME), launch, style);
+            let fields: Vec<(&str, Yaml)> = fields.iter().map(|(name, value)| (name.as_str(), value.clone())).collect();
+            yaml::set(&text, key, SERVER_NAME, &fields).map_err(|why| anyhow::anyhow!("in {shown}, {why}"))?
+        }
     };
     match changed {
         Some(new_text) => {
@@ -936,7 +1044,7 @@ fn erase_entry(target: &Target, env: &Env) -> Result<bool> {
             jsonc::remove(&text, &path).map_err(|problem| anyhow::anyhow!("{} {problem}, so zone will not change it", env.show(&target.path)))?
         }
         Format::Toml => {
-            let (rest, found) = toml::without_zone(&text);
+            let (rest, found) = toml::without_zone(&text).map_err(|problem| anyhow::anyhow!("{} {problem}, so zone will not change it", env.show(&target.path)))?;
             found.then_some(rest)
         }
         Format::Yaml(key, _) => yaml::remove(&text, key, SERVER_NAME),
@@ -978,19 +1086,49 @@ fn claude_command(claude: &Path, dir: &Option<PathBuf>) -> std::process::Command
     command
 }
 
+/// Where a Claude Code profile keeps zone's entry.
+const CLAUDE_ENTRY: [&str; 2] = ["mcpServers", SERVER_NAME];
+
 /// Registers with one Claude Code profile through `claude mcp add`, which takes Claude Code's
 /// own lock on its settings. Without the command, the profile's `.claude.json` is edited
 /// directly, the same way the command would.
+///
+/// `claude mcp add` refuses a name that is taken, so an entry that is there is removed first.
+/// When adding then fails, that entry is put back as it was. When it works, what the person
+/// had in the old entry (their own variables, a timeout) is carried over to the new one.
 fn claude_code_write(target: &Target, launch: &Launch, env: &Env, existing: &Found) -> Result<()> {
     let dir = target.claude_dir.clone().flatten();
     let Some(claude) = env.find_program("claude") else {
         write_entry(target, launch, env)?;
         return Ok(());
     };
+    let mut previous = None;
     if matches!(existing, Found::Present(_)) {
-        let _ = claude_command(&claude, &target.claude_dir.clone().flatten()).args(["mcp", "remove", "--scope", "user", SERVER_NAME]).output();
+        // Read before anything is removed: without a copy to put back, nothing is.
+        previous = jsonc::get(&read_text(&target.path)?, &CLAUDE_ENTRY).map_err(|problem| anyhow::anyhow!("{} {problem}", env.show(&target.path)))?;
+        let _ = claude_command(&claude, &dir).args(["mcp", "remove", "--scope", "user", SERVER_NAME]).output();
     }
-    let mut command = claude_command(&claude, &dir);
+    let added = claude_code_add(&claude, target, launch, env);
+    let Some(previous) = previous else { return added };
+    match added {
+        Ok(()) => {
+            let old = jsonc::set("", &CLAUDE_ENTRY, &previous).ok().flatten().unwrap_or_default();
+            let merged = with_json_entry(&old, &CLAUDE_ENTRY, launch, Style::ClaudeCode).ok().flatten().unwrap_or(old);
+            if let Ok(Some(entry)) = jsonc::get(&merged, &CLAUDE_ENTRY) {
+                claude_code_put(target, &entry, env).context("zone is registered, but the other settings its entry had could not be kept")?;
+            }
+            Ok(())
+        }
+        Err(error) => match claude_code_put(target, &previous, env) {
+            Ok(()) => Err(error.context("the entry that was there is back as it was")),
+            Err(lost) => Err(error.context(format!("the entry that was there could not be put back ({lost:#})"))),
+        },
+    }
+}
+
+fn claude_code_add(claude: &Path, target: &Target, launch: &Launch, env: &Env) -> Result<()> {
+    let dir = target.claude_dir.clone().flatten();
+    let mut command = claude_command(claude, &dir);
     command.args(["mcp", "add", "--scope", "user", SERVER_NAME]);
     for (key, value) in &launch.env {
         command.arg("--env").arg(format!("{key}={value}"));
@@ -1001,9 +1139,18 @@ fn claude_code_write(target: &Target, launch: &Launch, env: &Env, existing: &Fou
         bail!("`claude mcp add` failed: {}. To run it yourself: {}", String::from_utf8_lossy(&output.stderr).trim(), claude_code_manual(launch, dir.as_deref()));
     }
     match read_entry(target, env) {
-        Found::Present(found) if found.command == launch.command => Ok(()),
+        Found::Present(found) if found.command == launch.command && found.args == launch.args => Ok(()),
         _ => bail!("`claude mcp add` ran, but zone is not in {} afterwards", env.show(&target.path)),
     }
+}
+
+/// Makes a Claude Code profile's entry exactly `entry`, in the file itself.
+fn claude_code_put(target: &Target, entry: &Value, env: &Env) -> Result<()> {
+    let text = read_text(&target.path)?;
+    if let Some(changed) = jsonc::set(&text, &CLAUDE_ENTRY, entry).map_err(|problem| anyhow::anyhow!("{} {problem}", env.show(&target.path)))? {
+        save(&target.path, &changed)?;
+    }
+    Ok(())
 }
 
 fn claude_code_erase(target: &Target, env: &Env) -> Result<bool> {
@@ -1105,7 +1252,7 @@ pub fn register_with(target: &Target, launch: &Launch, env: &Env, state: &mut St
             _ => {}
         }
     }
-    if existing == Found::Present(launch.clone()) {
+    if matches!(&existing, Found::Present(found) if found.starts_like(launch)) {
         state.added(&id);
         return Outcome::Already;
     }
@@ -1122,7 +1269,14 @@ pub fn register_with(target: &Target, launch: &Launch, env: &Env, state: &mut St
                 (true, _) => Outcome::Registered,
             }
         }
-        Err(error) => Outcome::Failed(format!("{error:#}")),
+        Err(error) => {
+            // An entry zone lost while changing it was not taken out by the person, so nothing
+            // may read its absence that way later.
+            if matches!(existing, Found::Present(_)) && read_entry(target, env) == Found::Absent {
+                state.registered.remove(&id);
+            }
+            Outcome::Failed(format!("{error:#}"))
+        }
     }
 }
 
@@ -1289,23 +1443,31 @@ pub fn chosen(names: &[String], all: bool) -> Result<(Vec<Client>, bool)> {
     Ok((clients, false))
 }
 
-fn closing_lines(asked: &Launch, registered: &[Launch]) {
-    println!();
-    println!("It runs: {} {}", asked.command, asked.args.join(" "));
+/// What to know after an install. Nothing when no place has zone from it.
+fn closing_lines(asked: &Launch, registered: &[Launch], failed: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    if registered.is_empty() {
+        return lines;
+    }
+    lines.push(String::new());
+    lines.push(format!("It runs: {} {}", asked.command, asked.args.join(" ")));
     if asked.read_only() {
-        println!("Read-only: agents cannot flag items as processed.");
+        lines.push("Read-only: agents cannot flag items as processed.".to_string());
     }
     if let Some(limit) = asked.scope().and_then(|scope| scope.for_people()) {
-        println!("{limit}");
+        lines.push(limit);
     }
     // A place that already had a narrower view than what was asked for kept it.
     if registered.iter().any(|launch| launch.args != asked.args) {
-        println!(
+        lines.push(
             "A client that already had a limited view, or was read-only, keeps that (shown in brackets above). \
              To change it, say so: --kinds all shows it everything, --read-write lets it flag items."
+                .to_string(),
         );
     }
-    println!("New agent sessions have it. Apps that were already open (Claude Desktop, Cursor, an editor) need a restart.");
+    let who = if failed == 0 { "New agent sessions have it." } else { "New agent sessions in the places registered above have it." };
+    lines.push(format!("{who} Apps that were already open (Claude Desktop, Cursor, an editor) need a restart."));
+    lines
 }
 
 /// `zone mcp install`. `wish` is what was asked for about what the clients' agents may do and
@@ -1323,7 +1485,9 @@ pub fn install(names: &[String], all: bool, wish: &Wish) -> Result<()> {
     let mode = if all { Mode::All } else { Mode::Explicit };
     let (failed, registered) = register_each(&clients, &|existing| wish.launch_for(&base, existing), mode, &env, &mut state, false, wish.view_named);
     save_state(&state);
-    closing_lines(&base.with_view(wish.read_only, &wish.scope), &registered);
+    for line in closing_lines(&base.with_view(wish.read_only, &wish.scope), &registered, failed) {
+        println!("{line}");
+    }
     if failed > 0 {
         bail!("{failed} {} could not be registered (see above)", if failed == 1 { "place" } else { "places" });
     }
@@ -1801,3 +1965,216 @@ pub fn doctor_summary() -> Option<Summary> {
 
 #[cfg(test)]
 mod tests;
+
+/// Changing an entry that is already there.
+#[cfg(test)]
+mod update_tests {
+    use super::*;
+
+    fn env(home: &Path) -> Env {
+        Env {
+            home: home.to_path_buf(),
+            xdg_config: home.join(".config"),
+            app_config: home.join("AppConfig"),
+            local_data: home.join("LocalData"),
+            claude_config_dir: None,
+            codex_home: None,
+            hermes_home: None,
+            gemini_home: None,
+            qwen_home: None,
+            copilot_home: None,
+            goose_root: None,
+            search: vec![home.join("bin")],
+        }
+    }
+
+    fn launch() -> Launch {
+        Launch { command: "/opt/zone/bin/zone".into(), args: vec!["mcp".into(), "--read-only".into()], env: Vec::new() }
+    }
+
+    fn at_home() -> Launch {
+        Launch { env: vec![("ZONE_HOME".into(), "/data".into())], ..launch() }
+    }
+
+    fn write(path: &Path, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    fn read(path: &Path) -> String {
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    /// Writes `before` as the client's settings, registers, and returns the settings after.
+    /// Registering again must change nothing.
+    fn updated(client: Client, before: &str, launch: &Launch) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let env = env(dir.path());
+        let target = client.targets(&env).remove(0);
+        write(&target.path, before);
+        let mut state = State::default();
+        assert_eq!(register(&target, launch, &env, &mut state, Mode::Explicit), Outcome::Updated, "{client:?}");
+        let after = read(&target.path);
+        assert_eq!(register(&target, launch, &env, &mut state, Mode::Explicit), Outcome::Already, "{client:?}:\n{after}");
+        assert_eq!(read(&target.path), after);
+        after
+    }
+
+    #[test]
+    fn json_entries_keep_the_persons_own_keys() {
+        let before = "{\n  \"mcpServers\": {\n    \"zone\": {\n      // off while I travel\n      \"disabled\": true,\n      \"command\": \"/old/zone\",\n      \"args\": [\"mcp\"],\n      \"env\": {\n        \"RUST_LOG\": \"debug\",\n        \"ZONE_HOME\": \"/old\"\n      },\n      \"autoApprove\": [\"list_items\"]\n    }\n  }\n}\n";
+        let zone = |text: &str| jsonc::get(text, &["mcpServers", "zone"]).unwrap().unwrap();
+        let after = updated(Client::Cursor, before, &at_home());
+        assert!(after.contains("// off while I travel"), "{after}");
+        assert_eq!(
+            zone(&after),
+            json!({ "disabled": true, "command": "/opt/zone/bin/zone", "args": ["mcp", "--read-only"], "env": { "RUST_LOG": "debug", "ZONE_HOME": "/data" }, "autoApprove": ["list_items"] })
+        );
+        // With no data folder of its own, zone's variable goes and the person's stay.
+        assert_eq!(zone(&updated(Client::Cursor, before, &launch()))["env"], json!({ "RUST_LOG": "debug" }));
+        // An entry with no variables gets them.
+        let bare = "{\"mcpServers\": {\"zone\": {\"command\": \"/old/zone\", \"disabled\": true}}}";
+        assert_eq!(zone(&updated(Client::Cursor, bare, &at_home())), json!({ "command": "/opt/zone/bin/zone", "disabled": true, "args": ["mcp", "--read-only"], "env": { "ZONE_HOME": "/data" } }));
+        // A server at an address starts no program: nothing of it can stay.
+        let remote = "{\"mcpServers\": {\"zone\": {\"url\": \"https://example.com\"}}}";
+        assert_eq!(zone(&updated(Client::Cursor, remote, &launch())), json!({ "command": "/opt/zone/bin/zone", "args": ["mcp", "--read-only"] }));
+    }
+
+    #[test]
+    fn other_shapes_keep_them_too() {
+        let after = updated(Client::OpenCode, "{\"mcp\": {\"zone\": {\"type\": \"local\", \"command\": [\"/old/zone\", \"mcp\"], \"enabled\": false, \"environment\": {\"A\": \"b\"}}}}", &at_home());
+        assert_eq!(
+            jsonc::get(&after, &["mcp", "zone"]).unwrap().unwrap(),
+            json!({ "type": "local", "command": ["/opt/zone/bin/zone", "mcp", "--read-only"], "enabled": false, "environment": { "A": "b", "ZONE_HOME": "/data" } })
+        );
+        let after = updated(Client::Copilot, "{\"mcpServers\": {\"zone\": {\"type\": \"local\", \"command\": \"/old/zone\", \"args\": [], \"tools\": [\"list_items\"]}}}", &launch());
+        assert_eq!(jsonc::get(&after, &["mcpServers", "zone", "tools"]).unwrap().unwrap(), json!(["list_items"]));
+        // Zed's older shape is brought up to date with its variables.
+        let after = updated(Client::Zed, "{\"context_servers\": {\"zone\": {\"command\": {\"path\": \"/old/zone\", \"args\": [\"mcp\"], \"env\": {\"A\": \"b\"}}, \"settings\": {}}}}", &at_home());
+        assert_eq!(
+            jsonc::get(&after, &["context_servers", "zone"]).unwrap().unwrap(),
+            json!({ "command": "/opt/zone/bin/zone", "settings": {}, "args": ["mcp", "--read-only"], "env": { "A": "b", "ZONE_HOME": "/data" } })
+        );
+        let after = updated(Client::Codex, "[mcp_servers.zone]\ncommand = \"/old/zone\"\nargs = [\n  \"mcp\",\n  \"--read-only\",\n]\nstartup_timeout_sec = 30 # slow disk\n", &launch());
+        assert_eq!(after, "[mcp_servers.zone]\ncommand = \"/opt/zone/bin/zone\"\nargs = [\n  \"mcp\",\n  \"--read-only\",\n]\nstartup_timeout_sec = 30 # slow disk\n");
+        let after = updated(Client::Goose, "extensions:\n  zone:\n    name: zone\n    type: stdio\n    enabled: false\n    cmd: /old/zone\n    args: [mcp]\n    envs:\n      A: b\n    timeout: 60\n    bundled: true\n", &at_home());
+        let fields = yaml::get(&after, "extensions", "zone").unwrap();
+        for (key, value) in [
+            ("enabled", Yaml::Bool(false)),
+            ("timeout", Yaml::Int(60)),
+            ("bundled", Yaml::Bool(true)),
+            ("cmd", Yaml::Str("/opt/zone/bin/zone".into())),
+            ("envs", Yaml::Map(vec![("A".into(), "b".into()), ("ZONE_HOME".into(), "/data".into())])),
+        ] {
+            assert!(fields.contains(&(key.to_string(), value)), "{key}:\n{after}");
+        }
+    }
+
+    /// The limit someone wrote over several lines survives an install that points the entry here.
+    #[test]
+    fn a_read_only_codex_entry_stays_read_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = env(dir.path());
+        let target = Client::Codex.targets(&env).remove(0);
+        for text in [
+            "[mcp_servers.zone]\ncommand = \"/old/zone\"\nargs = [\n  \"mcp\",\n  \"--read-only\",\n]\n",
+            "mcp_servers.zone.command = \"/old/zone\"\nmcp_servers.zone.args = [\"mcp\", \"--read-only\"]\n",
+        ] {
+            write(&target.path, text);
+            let base = Launch { args: vec!["mcp".into()], ..launch() };
+            let wanted = Wish::default().launch_for(&base, &read_entry(&target, &env)).unwrap();
+            assert_eq!(wanted, launch());
+            assert_eq!(register(&target, &wanted, &env, &mut State::default(), Mode::Explicit), Outcome::Updated);
+            assert_eq!(read(&target.path), text.replace("/old/zone", "/opt/zone/bin/zone"));
+        }
+        write(&target.path, "model = \"never ends\n");
+        assert!(register(&target, &launch(), &env, &mut State::default(), Mode::Explicit).is_failure());
+        assert_eq!(read(&target.path), "model = \"never ends\n");
+    }
+
+    #[test]
+    fn nothing_is_promised_when_nothing_was_registered() {
+        assert!(closing_lines(&launch(), &[], 1).is_empty());
+        let all = closing_lines(&launch(), &[launch()], 0).join("\n");
+        assert!(all.contains("New agent sessions have it.") && all.contains("Read-only"), "{all}");
+        let some = closing_lines(&launch(), &[launch()], 1).join("\n");
+        assert!(!some.contains("New agent sessions have it.") && some.contains("in the places registered above"), "{some}");
+    }
+
+    /// A stand-in `claude` whose `mcp remove` empties the servers and whose `mcp add` runs `add`.
+    #[cfg(unix)]
+    fn fake_claude(home: &Path, add: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let file = home.join(".claude.json");
+        let script = format!(
+            "#!/bin/sh\nfile='{}'\nif [ \"$2\" = remove ]; then printf '{{\"numStartups\": 3, \"mcpServers\": {{}}}}' > \"$file\"; exit 0; fi\n{add}\n",
+            file.display()
+        );
+        let fake = home.join("bin").join("claude");
+        write(&fake, &script);
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[cfg(unix)]
+    const CLAUDE_BEFORE: &str = "{\"numStartups\": 3, \"mcpServers\": {\"zone\": {\"type\": \"stdio\", \"command\": \"/old/zone\", \"args\": [\"mcp\"], \"env\": {\"A\": \"b\"}, \"timeout\": 9}}}";
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_claude_code_change_puts_the_old_entry_back() {
+        // It says no, and it says yes without doing it.
+        for add in ["echo 'no room' >&2; exit 1", "exit 0"] {
+            let dir = tempfile::tempdir().unwrap();
+            let env = env(dir.path());
+            fake_claude(dir.path(), add);
+            let target = Client::ClaudeCode.targets(&env).remove(0);
+            write(&target.path, CLAUDE_BEFORE);
+            let mut state = State::default();
+            state.added(&target.id());
+            let outcome = register(&target, &launch(), &env, &mut state, Mode::Explicit);
+            assert!(matches!(&outcome, Outcome::Failed(why) if why.contains("back as it was") && why.contains("claude mcp add")), "{outcome:?}");
+            assert_eq!(serde_json::from_str::<Value>(&read(&target.path)).unwrap(), serde_json::from_str::<Value>(CLAUDE_BEFORE).unwrap());
+            assert!(state.registered.contains(&target.id()) && state.removed.is_empty());
+            let rows = survey(&env, &state, &launch());
+            assert_eq!(rows[0].standing, Standing::OtherCopy("/old/zone".into()));
+        }
+    }
+
+    /// Even when the old entry cannot be put back, its absence is not read as the person's doing.
+    #[cfg(unix)]
+    #[test]
+    fn an_entry_zone_lost_is_not_called_removed_by_the_person() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = env(dir.path());
+        // The settings end up as something zone will not write into.
+        fake_claude(dir.path(), "printf '{\"mcpServers\": 5}' > \"$file\"; exit 1");
+        let target = Client::ClaudeCode.targets(&env).remove(0);
+        write(&target.path, CLAUDE_BEFORE);
+        let mut state = State::default();
+        state.added(&target.id());
+        let outcome = register(&target, &launch(), &env, &mut state, Mode::Explicit);
+        assert!(matches!(&outcome, Outcome::Failed(why) if why.contains("could not be put back")), "{outcome:?}");
+        assert_eq!(survey(&env, &state, &launch())[0].standing, Standing::NotRegistered);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_claude_code_change_keeps_the_persons_own_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = env(dir.path());
+        fake_claude(
+            dir.path(),
+            "printf '{\"numStartups\": 4, \"mcpServers\": {\"zone\": {\"type\": \"stdio\", \"command\": \"/opt/zone/bin/zone\", \"args\": [\"mcp\", \"--read-only\"], \"env\": {\"ZONE_HOME\": \"/data\"}}}}' > \"$file\"",
+        );
+        let target = Client::ClaudeCode.targets(&env).remove(0);
+        write(&target.path, CLAUDE_BEFORE);
+        let mut state = State::default();
+        assert_eq!(register(&target, &at_home(), &env, &mut state, Mode::Explicit), Outcome::Updated);
+        let after: Value = serde_json::from_str(&read(&target.path)).unwrap();
+        assert_eq!(after["numStartups"], 4);
+        assert_eq!(
+            after["mcpServers"]["zone"],
+            json!({ "type": "stdio", "command": "/opt/zone/bin/zone", "args": ["mcp", "--read-only"], "env": { "A": "b", "ZONE_HOME": "/data" }, "timeout": 9 })
+        );
+        assert_eq!(register(&target, &at_home(), &env, &mut state, Mode::Explicit), Outcome::Already);
+    }
+}

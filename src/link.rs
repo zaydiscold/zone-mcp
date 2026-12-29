@@ -116,18 +116,29 @@ impl Drop for ClaimGuard {
 
 /// Loads this computer's iroh secret key, creating it the first time. The file holds the 32
 /// key bytes as hex and is readable only by its owner.
-pub fn load_or_create_key(dir: &Path) -> Result<SecretKey> {
-    let path = paths::secret_key(dir);
-    if let Some(key) = read_key(dir)? {
-        if paths::is_shared_with_others(&path) {
-            // Tighten a file someone loosened, rather than refusing to start.
-            let text = std::fs::read(&path)?;
-            paths::write_private(&path, &text)?;
+pub fn load_or_create_key(dir: &Path, db: &Db) -> Result<SecretKey> {
+    let expected = db.meta_get("endpoint_id")?;
+    let key = match read_key(dir)? {
+        Some(key) => key,
+        None if expected.is_some() || db.has_paired_phones()? => {
+            bail!("endpoint.key is missing for an existing Zone library with a recorded identity or paired phones. Restore the original endpoint.key beside zone.db in {} from backup. To reset identity, stop Zone, move the entire data folder aside, restart with a new library and pair each phone again.", dir.display());
         }
-        return Ok(key);
+        None => {
+            let key = SecretKey::from_bytes(&paths::random_bytes::<32>());
+            paths::write_private(&paths::secret_key(dir), format!("{}\n", paths::hex(&key.to_bytes())).as_bytes())?;
+            key
+        }
+    };
+    let id = endpoint_id_text(&key);
+    match expected {
+        Some(expected) if expected != id => bail!("endpoint.key does not match zone.db in {}. Restore the original endpoint.key from the same backup as the library.", dir.display()),
+        None => db.meta_set("endpoint_id", &id)?,
+        _ => {}
     }
-    let key = SecretKey::from_bytes(&paths::random_bytes::<32>());
-    paths::write_private(&path, format!("{}\n", paths::hex(&key.to_bytes())).as_bytes())?;
+    let path = paths::secret_key(dir);
+    if paths::is_shared_with_others(&path) {
+        paths::write_private(&path, format!("{}\n", paths::hex(&key.to_bytes())).as_bytes())?;
+    }
     Ok(key)
 }
 
@@ -140,7 +151,7 @@ pub fn read_key(dir: &Path) -> Result<Option<SecretKey>> {
         Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
     };
     let bytes = paths::unhex(text.trim()).filter(|b| b.len() == 32).with_context(|| {
-        format!("{} is damaged. Delete it to get a new identity (every phone must then pair again).", path.display())
+        format!("{} is damaged. Restore the original endpoint.key from a backup of this library.", path.display())
     })?;
     let bytes: [u8; 32] = bytes.try_into().expect("length checked");
     Ok(Some(SecretKey::from_bytes(&bytes)))
@@ -821,6 +832,34 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_or_wrong_key_never_replaces_a_known_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let db = Db::open(&paths::database(dir)).unwrap();
+        let key = load_or_create_key(dir, &db).unwrap();
+        let path = paths::secret_key(dir);
+        let saved = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(load_or_create_key(dir, &db).unwrap_err().to_string().contains("endpoint.key is missing"));
+        assert!(!path.exists());
+        paths::write_private(&path, "ab".repeat(32).as_bytes()).unwrap();
+        assert!(load_or_create_key(dir, &db).is_err());
+        paths::write_private(&path, &saved).unwrap();
+        assert_eq!(load_or_create_key(dir, &db).unwrap().public(), key.public());
+    }
+
+    #[test]
+    fn legacy_paired_library_also_requires_its_key() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut db = Db::open_in_memory().unwrap();
+        let secret = "ab".repeat(32);
+        db.create_offer(&secret, 1.0, 600.0).unwrap();
+        db.admit("phone", Some(&secret), &PhoneInfo::default(), 2.0).unwrap();
+        assert!(load_or_create_key(temp.path(), &db).is_err());
+        assert!(!paths::secret_key(temp.path()).exists());
+    }
 
     #[test]
     fn a_failed_handshake_is_said_once_an_hour_per_source() {

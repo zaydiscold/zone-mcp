@@ -191,10 +191,18 @@ public final class DaemonProcess: @unchecked Sendable {
             self.lock.unlock()
             if wasCurrent { onExit(finished.terminationStatus) }
         }
-        try process.run()
+        // Known before it runs, and under the lock until it does: a service that stops at once
+        // is still recognised as this one when its exit arrives, and a stop() at this moment
+        // waits for a process it can stop.
         lock.lock()
+        defer { lock.unlock() }
         self.process = process
-        lock.unlock()
+        do {
+            try process.run()
+        } catch {
+            self.process = nil
+            throw error
+        }
     }
 
     /// Stops the service and waits (a short while) for it to be gone.

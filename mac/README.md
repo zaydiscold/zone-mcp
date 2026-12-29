@@ -1,19 +1,27 @@
 # Zone for Mac
 
-A menu bar app that is the whole install of [zone](../README.md) on a Mac. Download one app,
-open it, scan one code with your iPhone. No terminal.
+Your iPhone dictations, notes and meeting transcripts in the menu bar, and inside your AI apps. One
+app, one code to scan, no terminal.
+
+## Install
+
+1. Download [Zone.dmg](https://github.com/zaydiscold/zone-mcp/releases/latest/download/Zone.dmg), open it,
+   and drag Zone to Applications.
+2. Open Zone on your Mac and choose **Pair a phone**.
+3. On your iPhone, open Zone, go to **Settings > Computers > Pair a computer**, and scan the code.
+
+The setup guide then connects your AI apps. To bring in a Zone backup, open **Settings > Read backups
+from a folder**. To update, download the new `Zone.dmg` and replace the app: Settings says when one is out.
+
+To remove Zone, disconnect your AI apps under **Agents**, turn off "Start Zone when you log in", quit Zone
+and delete the app. Your library stays in `~/Library/Application Support/Zone`.
 
 <p align="center">
   <img src="../docs/media/mac-popover.png" width="412" alt="The Zone menu bar window: which phone synced and when, a clip with a Copy button, the last meeting, three open notes, the latest items by kind, and four buttons">
 </p>
 
-It carries the `zone` program inside it and runs it for you. Everything zone does (receive
-your iPhone's dictations, notes and meeting transcripts, keep them in a library on this Mac,
-serve them to your AI agents) works the same as from the command line. The app adds what a
-command line cannot: a Z in the menu bar that says at a glance whether zone is running, a
-window that shows what just arrived, and a first-run guide.
-
-Everything pictured here is a made-up library.
+The app carries the [`zone`](../README.md) program and runs it for you. Every picture here shows a made-up
+library.
 
 ## What you get
 
@@ -61,8 +69,7 @@ dot: zone is not running. An exclamation mark: something needs you.
 
 **History, in a Zone window.** zone's history page, served by zone on this Mac, opens in a
 window of the app (**Open in browser** shows it in the browser instead). That is what lets
-the menu open it at a place: a meeting (`#/meeting/<id>`), the notes (`#/notes`). The links
-are made in one function, `PageRoutes` in `ZoneKit/Menu.swift`.
+the menu open it at a place: a meeting (`#/meeting/<id>`), the notes (`#/notes`).
 
 **Agents**, top to bottom:
 
@@ -96,7 +103,7 @@ left out, with no error. The guide's agents step keeps a switch per app.
 program and arguments that app would start (`AgentConfig`: JSON with or without comments,
 Codex's TOML, Hermes's YAML), starts exactly that with nothing of zone's in the environment,
 and asks it what every MCP client asks first (`initialize`, then `tools/list`). The answer
-is "Answers: 6 tools", or what went wrong in zone's own words. "zone on this Mac" at the
+is "Answers: 7 tools", or what went wrong in zone's own words. "zone on this Mac" at the
 foot is the same check with no app in between.
 
 An app whose entry starts a different copy of zone than the one that runs on this Mac says
@@ -109,9 +116,9 @@ says what `zone mcp status` says in a terminal.
 send everything again or forget it), pairing another, reading backups from a folder, copying
 what you send from the iPhone, opening Zone at login, the `zone` command, the library
 folder, updates, the setup guide, and Quit. The version is at the foot, once, and names the
-zone that is running when that is another version ("Zone 0.1.3. Running: zone 0.1.4"). Updates
-are one line: "Up to date", or "0.1.4 is available" with **Update** (which downloads that
-release's `Zone.dmg`), or "0.1.4 is not out as an app yet" when the release has no disk image
+zone that is running when that is another version. Updates
+are one line: "Up to date", or "0.1.6 is available" with **Update** (which downloads that
+release's `Zone.dmg`), or "0.1.6 is not out as an app yet" when the release has no disk image
 on it (a release is published with the command line's files first), or "Could not check for
 updates" with **Try again**. A build that is newer than the latest published release is up to
 date. When GitHub's API is at its hourly limit for the network, the app asks GitHub's website
@@ -122,10 +129,6 @@ instead.
   &nbsp;
   <img src="../docs/media/mac-popover-hidden.png" width="412" alt="The main window with Hide text on: the words are covered">
 </p>
-<p align="center">
-  <img src="../docs/media/mac-agents-choose.png" width="412" alt="The Agents page: five AI apps, sixteen profiles, each tested and answering with six tools, and the apps that are not connected folded under one line">
-</p>
-
 **Clips.** A clip is text you send from Zone on your iPhone to this Mac on purpose: what
 was on the phone's clipboard, something shared from another app, or something typed. When
 one arrives the Z pulses the way it does for anything arriving, and the clip leads the
@@ -143,9 +146,7 @@ was sent in the last two minutes is ready to paste here by the time you look up.
 shows what zone itself reports, and once it is on the line under it says how to try it, and
 after that when the last clip was put on the clipboard (or that it could not be). It is off
 until you turn it on (the setup guide asks once), and nothing else ever touches your
-clipboard. The app shows no notification and asks for no permission. This was run end to
-end on 2026-11-17 with a throwaway zone under a throwaway launchd agent, the way the login
-item runs: a clip from the stand-in phone came back from `pbpaste`.
+clipboard. The app shows no notification and asks for no permission.
 
 **The floating window.** The window icon at the top of the menu opens a small window that stays
 above your other windows and shows what you said as it arrives, with a search over the
@@ -184,8 +185,7 @@ iPhone. Every step can be skipped, and closing the window half way keeps your pl
 
 ## What macOS has to allow
 
-Zone asks for nothing it does not use. Four System Settings lists can matter, each
-established from how Zone works, not guessed:
+Zone asks for nothing it does not use. Four System Settings lists can matter:
 
 | List | When | Why | If it stays off |
 | --- | --- | --- | --- |
@@ -220,20 +220,6 @@ sense), and after that every five minutes and when Settings opens. Camera access
 AVFoundation and TCC's own preflight, the Files & Folders answer by reading the backup folder,
 and Login Items from `SMAppService`.
 
-## Install
-
-1. Download [Zone.dmg](https://github.com/zaydiscold/zone-mcp/releases/latest/download/Zone.dmg), open it, and drag Zone to Applications.
-2. Open Zone on your Mac and choose **Pair a phone**.
-3. On your iPhone, open Zone's **Settings > Computers (Beta) > Pair a computer** and scan the code.
-
-To import an existing library from a backup, open **Settings > Read backups from a folder** on your Mac.
-
-To remove it: quit Zone (that stops zone too), turn off "Start Zone when you log in" first if
-it was on, and delete the app. Your library stays in `~/Library/Application Support/Zone`.
-The AI clients you connected keep working, because they start the copy of zone in that
-folder, not the app. Disconnect them under Agents before deleting the app if you want them
-gone.
-
 ## How it runs zone
 
 The app owns the background service.
@@ -260,9 +246,7 @@ The app owns the background service.
   for a zone that stopped "successfully": launchd restarts the login item only when zone
   exits with an error. Since 0.1.2 zone itself reports a stop by a stray signal as one
   (exit 143 for SIGTERM, 129 for SIGHUP), so launchd brings it back by itself ten seconds
-  later; the app covers older versions and the ten seconds. (On 2026-11-16 a test step's
-  `pkill -f "zone serve"`, meant for its own copy, stopped the real one, and with 0.1.1 it
-  stayed stopped for five hours.)
+  later; the app covers older versions and the ten seconds.
 - **History and Flash wait for zone.** Clicked while zone is starting or down, each window
   opens at once and says "Starting zone" until it can load.
 - **The app's own copy of zone** lives at `~/Library/Application Support/Zone/bin/zone`. On
@@ -282,12 +266,9 @@ The app owns the background service.
   and "all but keyboard dictations" as `--exclude-sources keyboard` into that client's
   entry, and zone then never lists, searches or returns anything outside it to that client.
   A view or `--read-only` set from the command line is shown as it is and kept: whenever
-  the app registers a client again it repeats the flags the client already has. (zone
-  itself keeps them too since 2863a45. Before that, a plain `zone mcp install` put a client
-  back to everything, so the app never relies on it.) A client that starts another copy of
-  zone keeps its view too when "Use this app's" points it here (zone reports that entry's
-  view since 0b9bf93. With an older zone it cannot, so the client is registered with
-  everything and the app says so). Clips are a fourth kind: an agent that was limited to
+  the app registers a client again it repeats the flags the client already has. A client that starts another copy of
+  zone keeps its view too when "Use this app's" points it here (with a zone too old to report
+  that view, the client is registered with everything and the app says so). Clips are a fourth kind: an agent that was limited to
   dictations, notes and meetings before clips existed stays limited to those, and "notes
   and meetings only" leaves clips out.
 - **The `zone` command** is offered, never forced: Settings > zone command for the terminal. It is a link
@@ -341,16 +322,8 @@ runtime and, with Developer ID, a secure timestamp, which is what Apple asks for
 notarizes. The app also carries the hardened runtime's camera entitlement
 (`Zone/Zone.entitlements`) for the Flash window.
 
-**Once, the certificate.** Only the Account Holder of the developer team can make a
-Developer ID Application certificate. Every automatic way was tried on 2026-11-16 and Apple
-refused each:
-
-| Tried | Apple's answer |
-| --- | --- |
-| The App Store Connect API (`asc certificates create --certificate-type DEVELOPER_ID_APPLICATION_G2`, and `DEVELOPER_ID_APPLICATION`), Admin key | 403 "This operation can only be performed by the Account Holder." |
-| Xcode's cloud signing with the same key (`xcodebuild -exportArchive`, method `developer-id`, `-allowProvisioningUpdates -authenticationKey...`) | "Cloud signing permission error: You haven't been given access to cloud-managed distribution certificates." (No API key can be given that access; [Apple's forums](https://developer.apple.com/forums/thread/698117) agree.) |
-
-So it is two short steps, and the second is the release command itself:
+**Once, the certificate.** Only the Account Holder of the developer team can make a Developer ID
+Application certificate:
 
 1. `mac/scripts/developer-id.sh request` makes the private key (in the login keychain) and
    the request (`~/Desktop/Zone Developer ID.certSigningRequest`), and opens
@@ -379,8 +352,7 @@ runtime and a timestamp on zone. When Apple refuses a submission the script prin
 reasons, file by file. `check-dmg.sh` also runs on its own, on any `Zone.dmg`.
 
 Notarizing uses `asc notarization` when [asc](https://github.com/rorkai/App-Store-Connect-CLI)
-is installed and signed in (its key needs the Admin or Developer role; a submission was
-accepted and judged on 2026-11-16). Without asc, either make a notarytool profile once
+is installed and signed in (its key needs the Admin or Developer role). Without asc, either make a notarytool profile once
 (`xcrun notarytool store-credentials zone`) and run
 `mac/scripts/build-app.sh --notarize --notary-profile zone`, or set `NOTARY_KEY` (the `.p8`
 file), `NOTARY_KEY_ID` and `NOTARY_ISSUER`. `--identity` takes another identity by name or
@@ -391,8 +363,7 @@ ad hoc. That is enough for the install script, curl and Homebrew (none of them q
 they download). A tarball downloaded with a browser is quarantined, and so is the zone
 unpacked from it, and macOS refuses to run it until the person finds "Open Anyway" in System
 Settings. It also matters for Local Network: macOS remembers a program's answer by its
-signature, an ad hoc one is new with every build (this Mac's network privacy service lists a
-separate `zone-<hash>` for each build it has seen), so `zone install`'s login item can be
+signature, an ad hoc one is new with every build, so `zone install`'s login item can be
 asked again after an update. `mac/scripts/sign-cli.sh zone-<version>-macos-universal.tar.gz`
 signs that zone with Developer ID (hardened runtime, timestamp, identifier `wtf.zayd.zone`),
 has it notarized and packs it again. Signing changes the tarball's SHA-256, and the install
@@ -479,31 +450,3 @@ this file was taken this way.
 | `project.yml` | The Xcode project, generated with `xcodegen generate`. |
 | `scripts/` | `build-app.sh`, `build-zone-binary.sh`, `developer-id.sh`, `check-dmg.sh`, `sign-cli.sh`, the sandbox scripts, and the two that draw the app icon and the disk image background. |
 | `dmg/` | The disk image's layout and background. |
-
-## Not done yet
-
-- The app has not been run outside the sandbox, so four things are written but not
-  exercised: registering the real login item, taking over from a real `zone install` login
-  item, the administrator prompt for `/usr/local/bin`, and the folder chooser for the
-  backup folder (watching a folder was exercised, choosing one in the system window was not).
-- Pairing and clips were exercised with zone's stand-in phone, not with a real iPhone.
-- When the app is attached to an older zone that someone else runs (a login item from
-  before clips), the clipboard switch is saved but that zone does not act on it until the
-  app takes over.
-- Updates are a check against the latest GitHub release and a link to its disk image, made
-  when Settings comes into view. The app does not update itself, and says nothing about a
-  newer release anywhere else. The zone inside can be updated by itself with `zone update`.
-- The menu's links into the history page (`#/meeting/<id>`, `#/notes`) are the routes of
-  the page as of 7281a21, and were opened against it on 2026-11-17. The page of zone 0.1.2
-  and earlier does not know them and opens as it always did.
-- "Open notes" are the notes not marked Done, which is the flag an agent sets with
-  `mark_processed`: an agent that works through notes closes them here too.
-- The Developer ID certificate exists (made on 2026-11-16). A notarized disk image has not
-  yet been opened on a second Mac.
-- Flash in the window was run end to end with WebKit's stand-in camera, not yet with this
-  Mac's real camera: that first needs macOS's camera question answered for Zone, by a person.
-- The permission card was run against the real System Settings window (following it,
-  bringing the page back twice, giving up the third time, "Done" when the switch counts as
-  on), with test switches. A real refusal of each of the four lists has not been seen, and a
-  refused Local Network answer comes from Apple's documented "local network denied" reason,
-  not from an observed one.

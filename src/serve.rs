@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Result, anyhow, bail};
 use iroh::{Endpoint, Watcher};
@@ -102,6 +102,7 @@ pub async fn run(options: Options) -> Result<std::process::ExitCode> {
     let database_id = db.database_id()?;
     // Pairing codes that ran out while zone was not running.
     db.delete_expired_offers(paths::now_unix())?;
+    let key = link::load_or_create_key(&dir, &db)?;
     let db = Arc::new(Mutex::new(db));
     // Meeting recordings phones sent. What may no longer be kept (a meeting deleted while
     // zone was not running, a file left half written) is cleared before anything is served.
@@ -112,9 +113,8 @@ pub async fn run(options: Options) -> Result<std::process::ExitCode> {
         Err(error) => warn!("audio: could not clear old recordings: {error:#}"),
     }
 
-    let key = link::load_or_create_key(&dir)?;
     let endpoint_id = link::endpoint_id_text(&key);
-    let endpoint = link::bind(key).await?;
+    let mut endpoint = link::bind(key.clone()).await?;
     let computer_name = paths::computer_name();
 
     let token = web::load_or_create_token(&dir)?;
@@ -159,8 +159,7 @@ pub async fn run(options: Options) -> Result<std::process::ExitCode> {
         audio: Some(audio.clone()),
     });
     let web_task = tokio::spawn(web::serve(listener, web_state));
-    let link_task = tokio::spawn(link::accept_loop(endpoint.clone(), LinkState::new(db.clone(), computer_name, keeps_audio().then(|| audio.clone()))));
-    let info_task = tokio::spawn(keep_info_fresh(endpoint.clone(), info.clone(), dir.clone(), db.clone()));
+    let state = LinkState::new(db.clone(), computer_name, keeps_audio().then(|| audio.clone()));
     let backup_task = tokio::spawn(watch_backup_folder(db.clone(), info.clone(), dir.clone()));
     // Words removed on the page are kept thirty days, then erased, whether or not the page is open.
     // A meeting's recording goes with its words, and one that stopped arriving is cleared.
@@ -193,6 +192,7 @@ pub async fn run(options: Options) -> Result<std::process::ExitCode> {
     });
 
     let stop = tokio::select! {
+        never = supervise_link(&mut endpoint, key, state, info.clone(), dir.clone(), db.clone()) => match never {},
         stop = stops.wait() => stop,
         _ = program_replaced(program.clone()) => Stop::Replaced,
         _ = stop_requested(dir.clone(), stop_horizon) => Stop::Requested,
@@ -203,7 +203,7 @@ pub async fn run(options: Options) -> Result<std::process::ExitCode> {
         Stop::Signal(number) => info!("zone is stopping (signal {number})"),
         Stop::Replaced => info!("zone is stopping, to start the version that replaced it"),
     }
-    for task in [web_task, link_task, info_task, backup_task, erase_task] {
+    for task in [web_task, backup_task, erase_task] {
         task.abort();
         // Until the task is gone its port is still held, and the next zone needs it.
         let _ = task.await;
@@ -356,13 +356,92 @@ impl StopSignals {
     }
 }
 
+/// The stop select drops this future and its JoinSet, leaving the current endpoint
+/// with the caller for graceful shutdown, even if a retry was in progress.
+async fn supervise_link(
+    endpoint: &mut Endpoint,
+    key: iroh::SecretKey,
+    state: Arc<LinkState>,
+    info: Arc<Mutex<DaemonInfo>>,
+    dir: PathBuf,
+    db: Arc<Mutex<Db>>,
+) -> std::convert::Infallible {
+    let mut delay = Duration::from_secs(1);
+    let mut relay_lost = false;
+    loop {
+        let started = Instant::now();
+        let mut tasks = tokio::task::JoinSet::new();
+        let (listener, sessions) = (endpoint.clone(), state.clone());
+        tasks.spawn(async move {
+            link::accept_loop(listener, sessions).await;
+            "accept_loop_stopped"
+        });
+        tasks.spawn(keep_info_fresh(endpoint.clone(), info.clone(), dir.clone(), db.clone(), relay_lost));
+        let reason = match tasks.join_next().await {
+            Some(Ok(reason)) => reason,
+            Some(Err(error)) => {
+                warn!("link: transport task failed: {error}");
+                "transport_task_failed"
+            }
+            None => unreachable!(),
+        };
+        relay_lost = reason == "relay_lost";
+        tasks.shutdown().await;
+        warn!("link: restarting endpoint ({reason})");
+        if let Ok(mut current) = info.lock() {
+            current.relay_connected = false;
+            current.relay_url = None;
+            current.direct_addrs.clear();
+            current.bound_sockets.clear();
+            current.updated_at = paths::now_unix();
+            let _ = current.write(&dir);
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(5), endpoint.close()).await;
+        if started.elapsed() >= RELAY_GRACE * 2 {
+            delay = Duration::from_secs(1);
+        }
+        loop {
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_secs(30));
+            match link::bind(key.clone()).await {
+                Ok(next) => {
+                    *endpoint = next;
+                    break;
+                }
+                Err(error) => warn!("link: could not restart endpoint: {error:#}. Retrying in {} seconds.", delay.as_secs()),
+            }
+        }
+        info!("link: rebound endpoint after {reason}");
+        let db = db.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Ok(db) = db.lock() {
+                events::record(&db, "link_rebound", json!({ "reason": reason }));
+            }
+        });
+    }
+}
+
+fn woke(wall: Duration, monotonic: Duration) -> bool {
+    wall.saturating_sub(monotonic) > Duration::from_secs(15)
+}
+
 /// Keeps `daemon.json` describing how this computer can be reached right now.
-async fn keep_info_fresh(endpoint: Endpoint, info: Arc<Mutex<DaemonInfo>>, dir: PathBuf, db: Arc<Mutex<Db>>) {
+async fn keep_info_fresh(endpoint: Endpoint, info: Arc<Mutex<DaemonInfo>>, dir: PathBuf, db: Arc<Mutex<Db>>, relay_lost: bool) -> &'static str {
     // What the log and the feed last said: None before anything was said, then connected or not.
-    let mut said: Option<bool> = None;
+    let mut said = relay_lost.then_some(false);
+    let mut previous = (SystemTime::now(), Instant::now());
     let mut lost_since: Option<std::time::Instant> = None;
     let mut polls = 0u32;
     loop {
+        let now = (SystemTime::now(), Instant::now());
+        if woke(now.0.duration_since(previous.0).unwrap_or_default(), now.1.duration_since(previous.1)) {
+            info!("link: clock advanced during sleep, refreshing network paths");
+            lost_since = None;
+            if tokio::time::timeout(INFO_POLL, endpoint.network_change()).await.is_err() {
+                return "wake_refresh_timeout";
+            }
+        }
+        previous = now;
         let addr = endpoint.addr();
         let relay_url = addr.relay_urls().next().map(|url| url.to_string());
         let relay_connected = endpoint.home_relay_status().get().iter().any(|status| status.is_connected());
@@ -413,6 +492,9 @@ async fn keep_info_fresh(endpoint: Endpoint, info: Arc<Mutex<DaemonInfo>>, dir: 
                 let _ = current.write(&dir);
             }
         }
+        if lost_since.is_some_and(|since| since.elapsed() >= RELAY_GRACE) {
+            return "relay_lost";
+        }
         // Look often while the relay connection is still coming up, then settle down.
         let young = polls < 30;
         polls += 1;
@@ -442,5 +524,45 @@ async fn watch_backup_folder(db: Arc<Mutex<Db>>, info: Arc<Mutex<DaemonInfo>>, d
         // is checked every few seconds, and the folder itself every half minute.
         let reading = stepped.unwrap_or(false);
         tokio::time::sleep(if reading { Duration::from_secs(1) } else { setting_poll }).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wake_requires_more_than_fifteen_extra_wall_seconds() {
+        assert!(!woke(Duration::from_secs(20), Duration::from_secs(5)));
+        assert!(woke(Duration::from_secs(21), Duration::from_secs(5)));
+        assert!(!woke(Duration::ZERO, Duration::from_secs(5)));
+    }
+
+    #[tokio::test]
+    async fn closed_listener_rebinds_with_the_same_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Mutex::new(Db::open_in_memory().unwrap()));
+        let state = LinkState::new(db.clone(), "test".into(), None);
+        let key = iroh::SecretKey::from_bytes(&paths::random_bytes());
+        let mut endpoint = link::bind(key.clone()).await.unwrap();
+        let id = endpoint.id();
+        let original = endpoint.clone();
+        let info = Arc::new(Mutex::new(DaemonInfo::default()));
+        tokio::select! {
+            never = supervise_link(&mut endpoint, key, state, info.clone(), dir.path().into(), db.clone()) => match never {},
+            _ = async {
+                original.close().await;
+                loop {
+                    let rebound = db.lock().unwrap().events(None, None, 10).unwrap().iter().any(|e| e.event == "link_rebound");
+                    if rebound && !info.lock().unwrap().bound_sockets.is_empty() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            } => {}
+            _ = tokio::time::sleep(Duration::from_secs(15)) => panic!("listener was not replaced"),
+        }
+        assert_eq!(endpoint.id(), id);
+        endpoint.close().await;
     }
 }

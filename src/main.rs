@@ -74,9 +74,8 @@ use crate::db::Db;
     version,
     about = "Your iPhone's Zone dictations, notes and meeting transcripts, on this computer",
     long_about = "Receives the library of the Zone iPhone app and keeps a copy on this computer, for you to read \
-                  and search and for AI agents to use.\n\nGetting started:\n  zone install      start zone every time you log in\n  \
-                  zone pair         show the code to scan with your iPhone\n  zone open         see your transcriptions in the browser\n  \
-                  zone mcp install --all   let your AI agents read them",
+                  and search and for AI agents to use.\n\nGetting started:\n  zone install      start zone every time you log in, and connect your AI apps\n  \
+                  zone pair         show the code to scan with your iPhone\n  zone open         see your transcriptions in the browser",
     disable_help_subcommand = true
 )]
 struct Cli {
@@ -159,7 +158,7 @@ enum Command {
                             Flash arrived, the backup folder was read, zone started or stopped, the relay came or went.\n\n\
                             Names and counts only, never your words. The newest 2000 are kept.\n\n\
                             With --json each line is one JSON object: seq (a number that only goes up), at (Unix seconds), \
-                            time (local RFC 3339), event (the kind), then that kind's fields. The README lists them.")]
+                            time (local RFC 3339), event (the kind), then that kind's fields. docs/cli.md in the zone-mcp repository lists them.")]
     Events {
         /// Print one JSON object per line instead of text
         #[arg(long)]
@@ -844,6 +843,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
             } else {
                 clients::register_on_install()?;
             }
+            // Last, so the list of AI clients does not push it off the screen.
+            println!();
+            println!("Next: {}", if no_start { "`zone start`, then `zone pair`" } else { "`zone pair`" });
         }
         Command::Uninstall { only_login_item: true, .. } => service::uninstall(false)?,
         Command::Uninstall { no_stop, .. } => {

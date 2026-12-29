@@ -214,7 +214,7 @@ fn link_pairing_and_sync_over_iroh() {
     let no_daemon = sandbox.run(&["pair"]);
     assert!(!no_daemon.status.success());
     let message = String::from_utf8_lossy(&no_daemon.stderr).to_string();
-    assert!(message.contains("zone is not running") && message.contains("zone serve"), "{message}");
+    assert!(message.contains("zone is not running") && message.contains("zone start"), "{message}");
 
     let _daemon = Daemon::start(&sandbox);
     let addr = loopback_addr(&sandbox);
@@ -2182,7 +2182,7 @@ fn install_script_installs_checks_and_updates() {
     let again = run(&[("PATH", &format!("{dir}:/usr/bin:/bin:/usr/sbin:/sbin")), ("ZONE_VERSION", "v99.0.0")]);
     let out = String::from_utf8_lossy(&again.stdout).to_string();
     assert!(again.status.success(), "{out}");
-    assert!(out.contains("stop it and start it again") && !out.contains("is not on your PATH"), "{out}");
+    assert!(out.contains(&format!("Updated to {}.", env!("CARGO_PKG_VERSION"))) && !out.contains("Next:") && !out.contains("is not on your PATH"), "{out}");
     assert_ne!(std::fs::metadata(&installed).unwrap().ino(), before, "a new file, not the old one rewritten");
 
     // A download that is not what the checksums say: refused, and the zone that is there stays.
@@ -2259,8 +2259,7 @@ fn zone_update_asks_once_and_installs_the_newer_release() {
     let update = zone(&installed, "/api/newer").arg("update").output().unwrap();
     let said = text(&update);
     assert!(update.status.success(), "{said}\n{}", String::from_utf8_lossy(&update.stderr));
-    let resolved = std::fs::canonicalize(&installed).unwrap();
-    assert!(said.contains("zone 99.0.0 is out") && said.contains("Downloading zone 99.0.0") && said.contains(&format!("in {}", resolved.display())), "{said}");
+    assert!(said.contains("zone 99.0.0 is out") && said.contains("Downloading zone 99.0.0") && said.contains(&format!("Updated to {}.", env!("CARGO_PKG_VERSION"))), "{said}");
     assert!(!said.contains("Next:") && !said.contains("PATH"), "an update does not repeat the first steps: {said}");
     assert_ne!(std::fs::metadata(&installed).unwrap().ino(), before);
     assert_eq!(std::fs::read(&installed).unwrap(), std::fs::read(ZONE).unwrap());
@@ -3186,11 +3185,11 @@ fn install_registers_with_clients_and_doctor_names_the_missing_ones() {
     let state: Value = serde_json::from_slice(&std::fs::read(sandbox.zone_home.join("mcp-clients.json")).unwrap()).unwrap();
     assert_eq!(state["auto"], true);
 
-    // A client installed later: doctor names it and gives the command.
+    // A client installed later: doctor counts it and gives the command.
     std::fs::create_dir_all(sandbox.home.join(".gemini")).unwrap();
     let doctor = String::from_utf8(sandbox.run(&["doctor"]).stdout).unwrap();
     let line = line_for(&doctor, "[note] AI clients");
-    assert!(line.contains("installed but without zone: Gemini CLI"), "{doctor}");
+    assert!(line.contains("1 connected, 1 not connected") && doctor.contains("zone mcp status"), "{doctor}");
     assert!(doctor.contains("zone mcp install --all"), "{doctor}");
     // No daemon runs in the sandbox, so doctor exits 1; its report is still JSON.
     let report: Value = serde_json::from_slice(&sandbox.run(&["doctor", "--json"]).stdout).unwrap();

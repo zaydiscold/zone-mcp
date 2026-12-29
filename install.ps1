@@ -207,17 +207,25 @@
             if ($userPath) { $entries = @($userPath -split ';' | Where-Object { $_ }) }
             if (-not ($entries | Where-Object { $_.TrimEnd('\') -ieq $dir.TrimEnd('\') })) {
                 [Environment]::SetEnvironmentVariable('Path', (($entries + $dir) -join ';'), 'User')
-                Write-Host "Added $dir to your PATH. Open a new terminal for ``zone`` to be found."
+                Write-Host "Added $dir to your PATH. Terminals that were already open need to be reopened."
             }
             if (-not (($env:Path -split ';') | Where-Object { $_.TrimEnd('\') -ieq $dir.TrimEnd('\') })) { $env:Path = "$env:Path;$dir" }
         }
 
         if (-not $env:ZONE_INSTALL_UPDATING) {
             Write-Host ''
-            Write-Host 'Next:'
-            Write-Host '  zone install    start zone every time you log in, and let your AI agents use it'
-            Write-Host '  zone pair       show the code to scan with Zone on your iPhone'
-            Write-Host '  zone open       see your transcriptions in the browser'
+            if (($env:Path -split ';') | Where-Object { $_.TrimEnd('\') -ieq $dir.TrimEnd('\') }) {
+                Write-Host '`zone` is ready to use.'
+            } else {
+                Write-Host "``zone`` is ready to use. Run it as $target"
+            }
+            if (-not $updating) {
+                Write-Host ''
+                Write-Host 'Next:'
+                Write-Host '  zone install    start zone every time you log in, and connect your AI apps'
+                Write-Host '  zone pair       show the code to scan with Zone on your iPhone'
+                Write-Host '  zone open       see your transcriptions in the browser'
+            }
         }
     } finally {
         Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue

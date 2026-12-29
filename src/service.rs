@@ -323,7 +323,7 @@ fn install_plan(plan: &Plan, start: bool) -> Result<()> {
             path.display()
         );
     }
-    println!("Zone now starts when you log in, and it is running. Next: `zone pair`.");
+    println!("Zone now starts when you log in, and it is running.");
     Ok(())
 }
 
@@ -350,7 +350,7 @@ fn install_plan(plan: &Plan, start: bool) -> Result<()> {
             String::from_utf8_lossy(&enabled.stderr).trim()
         );
     }
-    println!("Zone now starts when you log in, and it is running. Next: `zone pair`.");
+    println!("Zone now starts when you log in, and it is running.");
     println!("To keep it running while you are logged out: loginctl enable-linger");
     Ok(())
 }
@@ -380,7 +380,7 @@ fn install_plan(plan: &Plan, start: bool) -> Result<()> {
         );
     }
     run_this_version(&plan.data_dir)?;
-    println!("Zone now starts when you log in, and it is running. Next: `zone pair`.");
+    println!("Zone now starts when you log in, and it is running.");
     Ok(())
 }
 
