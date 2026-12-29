@@ -133,6 +133,7 @@ pub async fn run(options: Options) -> Result<std::process::ExitCode> {
         http_port: port,
         relay_url: None,
         relay_connected: false,
+        reachable_since: None,
         bound_sockets: endpoint.bound_sockets().iter().map(|s| s.to_string()).collect(),
         direct_addrs: Vec::new(),
         backup: Default::default(),
@@ -405,6 +406,7 @@ async fn supervise_link(
         warn!("link: restarting endpoint ({reason})");
         if let Ok(mut current) = info.lock() {
             current.relay_connected = false;
+            current.reachable_since = None;
             current.relay_url = None;
             current.direct_addrs.clear();
             current.bound_sockets.clear();
@@ -527,6 +529,7 @@ async fn keep_info_fresh(endpoint: Endpoint, info: Arc<Mutex<DaemonInfo>>, dir: 
                 || current.bound_sockets != bound;
             current.relay_url = relay_url;
             current.relay_connected = relay_connected;
+            current.reachable_since = current.reachable_since.or_else(|| Some(paths::now_unix())).filter(|_| relay_connected);
             current.direct_addrs = direct_addrs;
             current.bound_sockets = bound;
             // Rewritten at least once a minute so `zone doctor` can tell it is alive.
@@ -538,10 +541,15 @@ async fn keep_info_fresh(endpoint: Endpoint, info: Arc<Mutex<DaemonInfo>>, dir: 
         if lost_since.is_some_and(|since| since.elapsed() >= relay.patience) && !relay.state.in_session() {
             return "relay_lost";
         }
-        // Look often while the relay connection is still coming up, then settle down.
-        let young = polls < 30;
+        // Look often while the relay connection is still coming up, then settle down. A pairing
+        // code waits for it, with a person watching.
+        let young = polls < 60;
         polls += 1;
-        pause = if young { Duration::from_secs(1) } else { INFO_POLL };
+        pause = match (young, relay_connected) {
+            (true, false) => Duration::from_millis(250),
+            (true, true) => Duration::from_secs(1),
+            (false, _) => INFO_POLL,
+        };
         tokio::time::sleep(pause).await;
     }
 }

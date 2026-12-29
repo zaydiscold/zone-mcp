@@ -297,7 +297,13 @@ pub fn route(head: &RequestHead, state: &WebState, nonce: &str) -> Reply {
         "/api/update" if get => unguarded(head, state, || Ok(update_answer(head.query.contains_key("again")))),
         // Every write is a POST, and like every /api/ route it needs the session cookie, the
         // right Host, and no other site as its Origin (checked above).
-        "/api/pair" if post => guarded(head, state, |db| pair(db, state)),
+        "/api/pair" if post => {
+            // Before the library is held: a code asked for as zone starts waits until a phone can use it.
+            while has_session(head, state) && state.info.lock().is_ok_and(|info| info.settling(paths::now_unix())) {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            guarded(head, state, |db| pair(db, state))
+        }
         "/api/done" if post => guarded(head, state, |db| set_done(db, &body_json(head)?)),
         "/api/remove" if post => guarded(head, state, |db| remove(db, &body_json(head)?)),
         "/api/restore" if post => guarded(head, state, |db| restore(db, &body_json(head)?)),

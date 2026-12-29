@@ -63,7 +63,7 @@ pub fn name(name: Option<&str>, reset: bool, as_json: bool) -> Result<()> {
 /// phone has used the code or it has run out, and returns false when it ran out.
 pub fn pair(show_qr: Option<bool>, with_relay: bool, as_json: bool, wait: Option<bool>) -> Result<bool> {
     let dir = paths::data_dir()?;
-    let Some(daemon) = DaemonInfo::read_if_running(&dir) else {
+    let Some(daemon) = DaemonInfo::when_reachable(&dir, || eprintln!("Zone has just started. Getting it ready for your phone...")) else {
         bail!(
             "zone is not running, so a phone would have nothing to pair with.\n{START_HINT}\nThen run `zone pair` again."
         );

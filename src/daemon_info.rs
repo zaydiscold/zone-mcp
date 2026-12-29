@@ -27,6 +27,9 @@ pub struct DaemonInfo {
     pub relay_url: Option<String>,
     #[serde(default)]
     pub relay_connected: bool,
+    /// When the relay connection now up was first seen (Unix seconds). None while there is none.
+    #[serde(default)]
+    pub reachable_since: Option<f64>,
     /// Local socket addresses the endpoint is bound to.
     #[serde(default)]
     pub bound_sockets: Vec<String>,
@@ -80,10 +83,45 @@ impl DaemonInfo {
         if is_running(dir) { DaemonInfo::read(dir) } else { None }
     }
 
+    /// True in the first moments after zone starts, while a phone that dialed would not find this
+    /// computer yet: the relay connection is still coming up, or the address it gave is still on
+    /// its way to the lookup service. A pairing code shown now would fail on the phone. A computer
+    /// that has no way to a relay stops settling after [`SETTLE_LIMIT`] and pairs on its own network.
+    pub fn settling(&self, now: f64) -> bool {
+        now - self.started_at < SETTLE_LIMIT && !self.reachable_since.is_some_and(|since| self.relay_connected && now - since >= PUBLISH_TIME)
+    }
+
+    /// The running daemon's description, once a phone can find it. Waits for a daemon that has only
+    /// just started, and calls `waiting` once if that takes a moment. None when none is running.
+    pub fn when_reachable(dir: &Path, mut waiting: impl FnMut()) -> Option<DaemonInfo> {
+        let asked = std::time::Instant::now();
+        let mut said = false;
+        loop {
+            match DaemonInfo::read_if_running(dir) {
+                Some(info) if !info.settling(paths::now_unix()) => return Some(info),
+                // It takes the lock, then writes down what it is: a moment later the file is there.
+                None if asked.elapsed() >= START_PATIENCE => return None,
+                Some(_) if !said => {
+                    said = true;
+                    waiting();
+                }
+                _ => {}
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+
     pub fn write(&self, dir: &Path) -> Result<()> {
         paths::write_private(&paths::daemon_info(dir), &serde_json::to_vec_pretty(self)?)
     }
 }
+
+/// How long after its start zone may take to be reachable before nothing waits for it any more.
+const SETTLE_LIMIT: f64 = 10.0;
+/// How long the address takes to reach the lookup service once the relay connection is up.
+const PUBLISH_TIME: f64 = 1.0;
+/// How long to look for a daemon that was started an instant ago.
+const START_PATIENCE: std::time::Duration = std::time::Duration::from_millis(1500);
 
 /// The daemon's hold on the data directory. Dropping it releases the lock.
 pub struct DaemonLock {
@@ -186,6 +224,26 @@ mod tests {
         }
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         looking.join().unwrap();
+    }
+
+    #[test]
+    fn a_code_waits_for_a_zone_that_has_only_just_started() {
+        let info = |started_at, reachable_since, relay_connected| DaemonInfo { started_at, reachable_since, relay_connected, ..Default::default() };
+        // Starting: no relay yet, then a relay whose address is still on its way.
+        assert!(info(100.0, None, false).settling(100.5));
+        assert!(info(100.0, Some(102.0), true).settling(102.4));
+        assert!(!info(100.0, Some(102.0), true).settling(103.0));
+        // With no relay at all, pairing on the same network is offered after a while.
+        assert!(!info(100.0, None, false).settling(110.0));
+        // A zone that has been up for long never makes anyone wait, whatever its relay does.
+        assert!(!info(100.0, Some(5000.0), true).settling(5000.1));
+        assert!(!info(100.0, None, false).settling(5000.0));
+    }
+
+    #[test]
+    fn nothing_running_is_said_soon() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(DaemonInfo::when_reachable(dir.path(), || panic!("nothing is starting")).is_none());
     }
 
     #[test]
