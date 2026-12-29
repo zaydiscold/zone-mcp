@@ -173,6 +173,7 @@ pub fn set(text: &str, key: &str, name: &str, fields: &[(&str, Yaml)]) -> Result
     let mut out: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
     match found.entry {
         Some((start, end)) => {
+            refuse_inline(&lines, start, key, name)?;
             if lines[start..end].concat().replace("\r\n", "\n") == entry.replace("\r\n", "\n") {
                 return Ok(None);
             }
@@ -190,6 +191,164 @@ pub fn set(text: &str, key: &str, name: &str, fields: &[(&str, Yaml)]) -> Result
         }
     }
     Ok(Some(out.concat()))
+}
+
+/// An entry written on one line, `zone: {command: ...}`, may hold limits this file does not
+/// read, so it is left to the person.
+fn refuse_inline(lines: &[&str], start: usize, key: &str, name: &str) -> Result<(), String> {
+    let value = value_after_key(lines[start].trim_start_matches(' '), name).unwrap_or_default();
+    if is_empty_inline(value) { Ok(()) } else { Err(format!("\"{name}\" under \"{key}\" is written on one line, so zone will not change it")) }
+}
+
+/// One field of an entry and the lines it is on.
+struct Field {
+    name: String,
+    start: usize,
+    end: usize,
+}
+
+/// A list's items may stand at the same indent as the key they belong to.
+fn is_item(content: &str) -> bool {
+    content.starts_with("- ") || content.trim_end() == "-"
+}
+
+/// The entry's fields with their lines, and their indent. Comments and blank lines after a
+/// field belong to what comes next.
+fn field_lines(lines: &[&str], start: usize, end: usize) -> Option<(usize, Vec<Field>)> {
+    let indent = lines[start + 1..end].iter().find(|l| !is_blank_or_comment(l)).map(|l| indent_of(l))?;
+    let mut fields: Vec<Field> = Vec::new();
+    for (at, line) in lines.iter().enumerate().take(end).skip(start + 1) {
+        if is_blank_or_comment(line) {
+            continue;
+        }
+        let content = &line[indent_of(line)..];
+        if indent_of(line) == indent
+            && !is_item(content)
+            && let Some((name, _)) = content.split_once(':')
+        {
+            fields.push(Field { name: scalar(name), start: at, end: at + 1 });
+        } else if let Some(field) = fields.last_mut() {
+            field.end = at + 1;
+        }
+    }
+    Some((indent, fields))
+}
+
+/// Puts `new` in place of lines `start..end`.
+fn splice(lines: &[&str], start: usize, end: usize, new: &str, nl: &str) -> String {
+    let mut out = lines[..start].concat();
+    if !new.is_empty() && !out.is_empty() && !out.ends_with('\n') {
+        out.push_str(nl);
+    }
+    out.push_str(new);
+    out.push_str(&lines[end..].concat());
+    out
+}
+
+/// What an update changes in an entry that is there already.
+pub struct Update<'a> {
+    /// The fields the entry needs. One that is there keeps its value, unless it is in `own`.
+    pub fields: &'a [(&'a str, Yaml)],
+    /// The fields that are zone's to set.
+    pub own: &'a [&'a str],
+    /// The field with the variables, and the one variable in it that is zone's to set.
+    pub env_key: &'a str,
+    pub variable: &'a str,
+}
+
+/// Changes only what is zone's in the entry `name` under `key`. Every other line of it stays
+/// byte for byte: the person's own fields, whatever is nested in them, and comments. Returns
+/// None when nothing changes.
+pub fn update(text: &str, key: &str, name: &str, update: &Update) -> Result<Option<String>, String> {
+    let nl = newline(text);
+    let mut now = text.to_string();
+    for (field, value) in update.fields {
+        let lines: Vec<&str> = now.split_inclusive('\n').collect();
+        let (start, end) = layout(&lines, key, name).entry.ok_or("zone's entry could not be found")?;
+        refuse_inline(&lines, start, key, name)?;
+        let (indent, found) = field_lines(&lines, start, end).ok_or("zone's entry is empty")?;
+        let pad = " ".repeat(indent);
+        let unit = " ".repeat(indent.saturating_sub(indent_of(lines[start])).clamp(1, 4));
+        let render = |value: &Yaml| {
+            let mut out = String::new();
+            render_field(&mut out, &pad, &unit, field, value, nl);
+            out
+        };
+        let there = found.iter().find(|f| f.name == *field);
+        let changed = if *field == update.env_key {
+            change_variable(&lines, there, update.variable, value, end, nl, &render)?
+        } else {
+            let same = |f: &Field| get(&now, key, name).unwrap_or_default().iter().any(|(k, v)| *k == f.name && v == value);
+            match there {
+                Some(f) if !update.own.contains(field) || same(f) => None,
+                Some(f) => Some(splice(&lines, f.start, f.end, &render(value), nl)),
+                None => Some(splice(&lines, end, end, &render(value), nl)),
+            }
+        };
+        if let Some(changed) = changed {
+            now = changed;
+        }
+    }
+    Ok((now != text).then_some(now))
+}
+
+/// Sets `variable` as it is in `wanted`, or takes it out when it is not there.
+fn change_variable(lines: &[&str], there: Option<&Field>, variable: &str, wanted: &Yaml, end: usize, nl: &str, render: &dyn Fn(&Yaml) -> String) -> Result<Option<String>, String> {
+    let Yaml::Map(wanted_pairs) = wanted else { return Err("variables are a mapping".to_string()) };
+    let value = wanted_pairs.iter().find(|(k, _)| k == variable).map(|(_, v)| v.as_str());
+    let Some(field) = there else {
+        return Ok(Some(splice(lines, end, end, &render(wanted), nl)));
+    };
+    let first = lines[field.start].trim();
+    let on_line = strip_comment(first.split_once(':').map_or("", |(_, v)| v)).trim();
+    let children: Vec<usize> = (field.start + 1..field.end).filter(|&i| !is_blank_or_comment(lines[i])).collect();
+    if on_line.is_empty() && !children.is_empty() {
+        let indent = indent_of(lines[children[0]]);
+        let mine = children.iter().copied().find(|&i| indent_of(lines[i]) == indent && value_after_key(&lines[i][indent..], variable).is_some());
+        let line = value.map(|v| format!("{}{variable}: {}{nl}", " ".repeat(indent), quote(v)));
+        return Ok(match (mine, line) {
+            (Some(at), Some(_)) if value_after_key(&lines[at][indent..], variable).map(scalar).as_deref() == value => None,
+            (Some(at), Some(line)) => Some(splice(lines, at, at + 1, &line, nl)),
+            (None, Some(line)) => Some(splice(lines, field.end, field.end, &line, nl)),
+            // The last one: an empty mapping is written as one, never as a bare key.
+            (Some(_), None) if children.len() == 1 => Some(splice(lines, field.start, field.end, &render(&Yaml::Map(Vec::new())), nl)),
+            (Some(at), None) => Some(splice(lines, at, at + 1, "", nl)),
+            (None, None) => None,
+        });
+    }
+    let mut pairs = match flow_value(&joined(lines, field)) {
+        Some(Yaml::Map(pairs)) => pairs,
+        None if is_empty_inline(on_line) => Vec::new(),
+        // A reference to variables kept elsewhere, for one.
+        _ if value.is_none() => return Ok(None),
+        _ => return Err("the variables in zone's entry are written in a way zone does not read, so it will not change them".to_string()),
+    };
+    if pairs.iter().find(|(k, _)| k == variable).map(|(_, v)| v.as_str()) == value {
+        return Ok(None);
+    }
+    pairs.retain(|(k, _)| k != variable);
+    pairs.extend(value.map(|v| (variable.to_string(), v.to_string())));
+    Ok(Some(splice(lines, field.start, field.end, &render(&Yaml::Map(pairs)), nl)))
+}
+
+/// A field's value as one line of text, for one written as `[a,` with the rest below.
+fn joined(lines: &[&str], field: &Field) -> String {
+    let mut out = String::new();
+    for (at, line) in lines[field.start..field.end].iter().enumerate() {
+        let part = if at == 0 { line.split_once(':').map_or("", |(_, v)| v) } else { line };
+        out.push_str(strip_comment(part).trim());
+        out.push(' ');
+    }
+    out.trim().to_string()
+}
+
+/// `[a, b]` or `{a: 1}`.
+fn flow_value(text: &str) -> Option<Yaml> {
+    if let Some(inner) = text.strip_prefix('[').and_then(|v| v.strip_suffix(']')) {
+        return Some(Yaml::List(split_flow(inner).iter().map(|s| scalar(s)).collect()));
+    }
+    let inner = text.strip_prefix('{').and_then(|v| v.strip_suffix('}'))?;
+    Some(Yaml::Map(split_flow(inner).iter().filter_map(|p| p.split_once(':').map(|(k, v)| (scalar(k), scalar(v)))).collect()))
 }
 
 /// Takes out the entry `name` under `key`. Returns the new text, or None when it is not there.
@@ -253,48 +412,35 @@ fn split_flow(text: &str) -> Vec<String> {
 pub fn get(text: &str, key: &str, name: &str) -> Option<Vec<(String, Yaml)>> {
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
     let (start, end) = layout(&lines, key, name).entry?;
-    let body: Vec<&str> = lines[start + 1..end].iter().copied().filter(|l| !is_blank_or_comment(l)).collect();
-    let field_indent = body.first().map(|l| indent_of(l))?;
-    let mut fields = Vec::new();
-    let mut i = 0;
-    while i < body.len() {
-        let line = body[i].trim_end();
-        i += 1;
-        if indent_of(line) != field_indent {
-            continue;
-        }
-        let content = &line[field_indent..];
-        let Some((field, value)) = content.split_once(':') else { continue };
-        let field = scalar(field);
-        let value = strip_comment(value).trim();
-        let parsed = if let Some(inner) = value.strip_prefix('[').and_then(|v| v.strip_suffix(']')) {
-            Yaml::List(split_flow(inner).iter().map(|s| scalar(s)).collect())
-        } else if let Some(inner) = value.strip_prefix('{').and_then(|v| v.strip_suffix('}')) {
-            Yaml::Map(split_flow(inner).iter().filter_map(|p| p.split_once(':').map(|(k, v)| (scalar(k), scalar(v)))).collect())
-        } else if value.is_empty() {
-            // A block list or mapping on the lines below.
-            let mut items = Vec::new();
-            let mut pairs = Vec::new();
-            while i < body.len() && indent_of(body[i]) > field_indent {
-                let inner = body[i].trim();
-                if let Some(item) = inner.strip_prefix("- ") {
-                    items.push(scalar(strip_comment(item)));
-                } else if let Some((k, v)) = inner.split_once(':') {
-                    pairs.push((scalar(k), scalar(strip_comment(v))));
-                }
-                i += 1;
-            }
-            if !items.is_empty() { Yaml::List(items) } else { Yaml::Map(pairs) }
-        } else if value == "true" || value == "false" {
-            Yaml::Bool(value == "true")
-        } else if let Ok(n) = value.parse::<i64>() {
-            Yaml::Int(n)
-        } else {
-            Yaml::Str(scalar(value))
-        };
-        fields.push((field, parsed));
+    let (_, fields) = field_lines(&lines, start, end)?;
+    Some(fields.into_iter().map(|field| (field.name.clone(), read_field(&lines, &field))).collect())
+}
+
+fn read_field(lines: &[&str], field: &Field) -> Yaml {
+    let value = strip_comment(lines[field.start].split_once(':').map_or("", |(_, v)| v)).trim();
+    if value.starts_with(['[', '{'])
+        && let Some(flow) = flow_value(&joined(lines, field))
+    {
+        return flow;
     }
-    Some(fields)
+    if value.is_empty() {
+        // A block list or mapping on the lines below.
+        let mut items = Vec::new();
+        let mut pairs = Vec::new();
+        for line in lines[field.start + 1..field.end].iter().filter(|l| !is_blank_or_comment(l)) {
+            let inner = line.trim();
+            if let Some(item) = inner.strip_prefix("- ") {
+                items.push(scalar(strip_comment(item)));
+            } else if let Some((k, v)) = inner.split_once(':') {
+                pairs.push((scalar(k), scalar(strip_comment(v))));
+            }
+        }
+        return if items.is_empty() { Yaml::Map(pairs) } else { Yaml::List(items) };
+    }
+    match value {
+        "true" | "false" => Yaml::Bool(value == "true"),
+        _ => value.parse().map_or_else(|_| Yaml::Str(scalar(value)), Yaml::Int),
+    }
 }
 
 #[cfg(test)]
@@ -408,5 +554,53 @@ voice:
         assert_eq!(read[1].1, Yaml::List(vec!["mcp".into(), "a, b".into()]));
         assert_eq!(scalar("'it''s'"), "it's");
         assert_eq!(strip_comment("\"a # b\" # c"), "\"a # b\" ");
+    }
+
+    fn change(text: &str, home: Option<&str>) -> Result<Option<String>, String> {
+        let env = home.map(|h| ("ZONE_HOME".to_string(), h.to_string())).into_iter().collect::<Vec<_>>();
+        let mut fields = vec![("command", Yaml::Str("/new/zone".into())), ("args", Yaml::List(vec!["mcp".into(), "--read-only".into()]))];
+        // As for Hermes: no variables, no field for them unless the entry has one.
+        if !env.is_empty() || get(text, "mcp_servers", "zone").unwrap().iter().any(|(k, _)| k == "env") {
+            fields.push(("env", Yaml::Map(env)));
+        }
+        update(text, "mcp_servers", "zone", &Update { fields: &fields, own: &["command", "args"], env_key: "env", variable: "ZONE_HOME" })
+    }
+
+    /// Lists at the key's own indent are how many YAML writers put them. A limit in one counts.
+    #[test]
+    fn a_list_at_the_keys_indent_is_read() {
+        let text = "mcp_servers:\n  zone:\n    args:\n    - mcp\n    - --read-only\n    command: /old/zone\n";
+        let read = get(text, "mcp_servers", "zone").unwrap();
+        assert_eq!(read, vec![("args".into(), Yaml::List(vec!["mcp".into(), "--read-only".into()])), ("command".into(), Yaml::Str("/old/zone".into()))]);
+        assert_eq!(change(text, None).unwrap().unwrap(), text.replace("/old/zone", "\"/new/zone\""));
+        let wrapped = "mcp_servers:\n  zone:\n    command: /old/zone\n    args: [mcp, # the server\n      --read-only]\n";
+        assert_eq!(get(wrapped, "mcp_servers", "zone").unwrap()[1].1, Yaml::List(vec!["mcp".into(), "--read-only".into()]));
+    }
+
+    #[test]
+    fn an_update_leaves_every_other_line_of_the_entry() {
+        let text = "mcp_servers:\n  zone:\n    # mine\n    command: /old/zone\n    args: [mcp]\n    tools:\n      include:\n        - list_items # only this\n      prompts: false\n    timeout: 1.5\n    <<: *shared\n    env:\n      PORT: 0080\n      ZONE_HOME: /old\n\n  files:\n    command: npx\n";
+        let after = change(text, Some("/data")).unwrap().unwrap();
+        assert_eq!(after, text.replace("/old/zone", "\"/new/zone\"").replace("[mcp]", "[\"mcp\", \"--read-only\"]").replace("ZONE_HOME: /old", "ZONE_HOME: \"/data\""));
+        assert_eq!(change(&after, Some("/data")).unwrap(), None);
+        // Without a data folder, only that variable goes.
+        assert_eq!(change(&after, None).unwrap().unwrap(), after.replace("      ZONE_HOME: \"/data\"\n", ""));
+        // The file's last line has no line break, and neither variables nor arguments are there.
+        let bare = change("mcp_servers:\n  zone:\n    command: /old/zone", Some("/data")).unwrap().unwrap();
+        assert_eq!(bare, "mcp_servers:\n  zone:\n    command: \"/new/zone\"\n    args: [\"mcp\", \"--read-only\"]\n    env:\n      ZONE_HOME: \"/data\"\n");
+        assert!(change(&bare, None).unwrap().unwrap().ends_with("    env: {}\n"));
+        let flow = "mcp_servers:\n  zone:\n    command: /old/zone\n    env: {A: b}\n";
+        assert!(change(flow, Some("/data")).unwrap().unwrap().contains("    env:\n      A: \"b\"\n      ZONE_HOME: \"/data\"\n"));
+        let windows = change(&text.replace('\n', "\r\n"), Some("/data")).unwrap().unwrap();
+        assert_eq!(windows, change(text, Some("/data")).unwrap().unwrap().replace('\n', "\r\n"));
+    }
+
+    #[test]
+    fn what_cannot_be_read_is_refused() {
+        let inline = "mcp_servers:\n  zone: {command: /old/zone, args: [mcp, --read-only]}\n";
+        assert!(set(inline, "mcp_servers", "zone", &fields()).unwrap_err().contains("one line"));
+        let elsewhere = "mcp_servers:\n  zone:\n    command: /old/zone\n    env: *shared\n";
+        assert!(change(elsewhere, Some("/data")).is_err());
+        assert!(change(elsewhere, None).unwrap().unwrap().contains("env: *shared\n"));
     }
 }

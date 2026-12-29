@@ -971,38 +971,19 @@ fn with_json_entry(text: &str, path: &[&str], launch: &Launch, style: Style) -> 
     Ok((now != text).then_some(now))
 }
 
-/// The fields for zone's entry in a YAML file: what `launch` needs, with the switches, numbers,
-/// plain words and variables the person has in the entry kept.
-fn kept_yaml_fields(existing: Option<Vec<(String, Yaml)>>, launch: &Launch, style: Style) -> Vec<(String, Yaml)> {
-    let mut fields: Vec<(String, Yaml)> = launch.yaml_fields(style).into_iter().map(|(key, value)| (key.to_string(), value)).collect();
-    let existing = existing.unwrap_or_default();
+/// The same for a YAML file: an entry that is there keeps every line that is not zone's.
+fn with_yaml_entry(text: &str, key: &str, launch: &Launch, style: Style) -> Result<Option<String>, String> {
+    let mut fields = launch.yaml_fields(style);
+    let existing = yaml::get(text, key, SERVER_NAME).unwrap_or_default();
     if Launch::from_yaml(&existing).is_none_or(|found| found.command.is_empty()) {
-        return fields;
+        return yaml::set(text, key, SERVER_NAME, &fields);
     }
     let env_key = if style == Style::Goose { "envs" } else { "env" };
-    for (key, value) in existing {
-        let mine = fields.iter().position(|(name, _)| *name == key);
-        match value {
-            _ if matches!(key.as_str(), "command" | "cmd" | "args") => {}
-            Yaml::Map(theirs) if key == env_key => {
-                let mut env: Vec<(String, String)> = theirs.into_iter().filter(|(name, _)| name != paths::ENV_HOME).collect();
-                env.extend(launch.env.iter().cloned());
-                match mine {
-                    Some(index) => fields[index].1 = Yaml::Map(env),
-                    None if env.is_empty() => {}
-                    None => fields.push((key, Yaml::Map(env))),
-                }
-            }
-            Yaml::Bool(_) | Yaml::Int(_) | Yaml::Str(_) if mine.is_some() => fields[mine.unwrap_or_default()].1 = value,
-            Yaml::Bool(_) | Yaml::Int(_) => fields.push((key, value)),
-            // Written back in quotes, so only what is a string without them too.
-            Yaml::Str(ref words) if words.starts_with(|c: char| c.is_alphabetic() || c == '/') && !matches!(words.as_str(), "null" | "Null" | "NULL") => {
-                fields.push((key, value));
-            }
-            _ => {}
-        }
+    // The variables the entry has may include a data folder that no longer applies.
+    if existing.iter().any(|(name, _)| name == env_key) && !fields.iter().any(|(name, _)| *name == env_key) {
+        fields.push((env_key, Yaml::Map(Vec::new())));
     }
-    fields
+    yaml::update(text, key, SERVER_NAME, &yaml::Update { fields: &fields, own: &["command", "cmd", "args"], env_key, variable: paths::ENV_HOME })
 }
 
 /// Writes zone's entry into a target's file. Returns false when it was already exactly so.
@@ -1017,9 +998,7 @@ fn write_entry(target: &Target, launch: &Launch, env: &Env) -> Result<bool> {
         }
         Format::Toml => toml::with_zone(&text, launch).map_err(|problem| anyhow::anyhow!("{shown} {problem}, so zone will not change it"))?,
         Format::Yaml(key, style) => {
-            let fields = kept_yaml_fields(yaml::get(&text, key, SERVER_NAME), launch, style);
-            let fields: Vec<(&str, Yaml)> = fields.iter().map(|(name, value)| (name.as_str(), value.clone())).collect();
-            yaml::set(&text, key, SERVER_NAME, &fields).map_err(|why| anyhow::anyhow!("in {shown}, {why}"))?
+            with_yaml_entry(&text, key, launch, style).map_err(|why| anyhow::anyhow!("in {shown}, {why}"))?
         }
     };
     match changed {
@@ -2090,6 +2069,27 @@ mod update_tests {
         write(&target.path, "model = \"never ends\n");
         assert!(register(&target, &launch(), &env, &mut State::default(), Mode::Explicit).is_failure());
         assert_eq!(read(&target.path), "model = \"never ends\n");
+    }
+
+    /// Hermes writes lists at the key's own indent. The limits in them, and the list of tools the
+    /// person allows, survive an install.
+    #[test]
+    fn a_limited_hermes_entry_stays_limited() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = env(dir.path());
+        let target = Client::Hermes.targets(&env).remove(0);
+        let text = "mcp_servers:\n  zone:\n    args:\n    - mcp\n    - --read-only\n    command: /old/zone\n    tools:\n      include:\n      - list_items\n";
+        write(&target.path, text);
+        let base = Launch { args: vec!["mcp".into()], ..launch() };
+        let wanted = Wish::default().launch_for(&base, &read_entry(&target, &env)).unwrap();
+        assert_eq!(wanted, launch());
+        assert_eq!(register(&target, &wanted, &env, &mut State::default(), Mode::Explicit), Outcome::Updated);
+        assert_eq!(read(&target.path), text.replace("/old/zone", "\"/opt/zone/bin/zone\""));
+        // On one line it is not read, so it is not replaced either.
+        let inline = "mcp_servers:\n  zone: {command: /old/zone, args: [mcp, --read-only]}\n";
+        write(&target.path, inline);
+        assert!(register(&target, &launch(), &env, &mut State::default(), Mode::Explicit).is_failure());
+        assert_eq!(read(&target.path), inline);
     }
 
     #[test]

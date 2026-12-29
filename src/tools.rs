@@ -482,7 +482,7 @@ fn filter(db: &Db, args: &Map<String, Value>, clock: &Clock, scope: &Scope) -> R
             scope.short().unwrap_or_default()
         );
     }
-    if let Some(hidden) = sources.iter().find(|s| scope.hides_source(s)) {
+    if let Some(hidden) = sources.iter().find(|s| scope.hides_source(&s.to_lowercase())) {
         bail!(
             "this server does not show items with source {hidden}: it has a limited view ({}). Tell the person this connection does not include them.",
             scope.short().unwrap_or_default()
@@ -2151,6 +2151,8 @@ mod tests {
         // A limited view names only what it shows.
         let refused = list(&mut db, &limited(&["note"], &["keyboard"]), json!({ "kinds": ["memo"] })).unwrap_err().to_string();
         assert!(refused.contains("are: note.") && !refused.contains("dictation"), "{refused}");
+        let refused = list(&mut db, &limited(&[], &["keyboard"]), json!({ "sources": ["Keyboard"] })).unwrap_err().to_string();
+        assert!(refused.contains("does not show"), "{refused}");
         let refused = list(&mut db, &limited(&[], &["keyboard"]), json!({ "sources": ["memo"] })).unwrap_err().to_string();
         assert!(refused.contains("are: app, note"), "{refused}");
         // A source from a later Zone counts as soon as an item has it.
