@@ -2,37 +2,28 @@ import AppKit
 import Observation
 import SwiftUI
 
-/// The five accents from Zone for iPhone 1.0.6 (`AccentChoice`).
+/// The five accents from Zone for iPhone (`AccentChoice`), in its tones: one for dark paper and one
+/// for cream, both readable as text.
 enum ZoneAccent: String, CaseIterable, Sendable {
     case violet, ice, ember, mint, rose
 
     var darkHex: UInt32 {
         switch self {
-        case .violet: 0xC48AFF
-        case .ice: 0xA5D6E4
-        case .ember: 0xFFA341
-        case .mint: 0x8CE6BE
-        case .rose: 0xF6ACBE
+        case .violet: 0xBCA2FD
+        case .ice: 0x69CCE7
+        case .ember: 0xFDAE6A
+        case .mint: 0x62D3A5
+        case .rose: 0xFAA8BB
         }
     }
 
     var lightHex: UInt32 {
         switch self {
         case .violet: 0x7149E8
-        case .ice: 0x007D9D
-        case .ember: 0xD14200
-        case .mint: 0x0E8657
-        case .rose: 0xC44068
-        }
-    }
-
-    var lightTextHex: UInt32 {
-        switch self {
-        case .violet: 0x5E38CF
-        case .ice: 0x0A6B84
-        case .ember: 0xA6461E
-        case .mint: 0x0B6E47
-        case .rose: 0x9E2D50
+        case .ice: 0x0C718D
+        case .ember: 0xB34315
+        case .mint: 0x0C764D
+        case .rose: 0xB9365F
         }
     }
 
@@ -102,10 +93,10 @@ enum Zone {
     static func field(_ scheme: ColorScheme) -> Color {
         scheme == .dark ? Color(hex: 0x262626) : Color(hex: 0xF6EFDB)
     }
-    /// Accent as text. Light paper gets a deeper tone of the same hue.
+    /// Accent as text.
     @MainActor static func accentText(_ scheme: ColorScheme) -> Color {
         let choice = ZoneAccentStore.shared.choice
-        return Color(hex: scheme == .dark ? choice.darkHex : choice.lightTextHex)
+        return Color(hex: scheme == .dark ? choice.darkHex : choice.lightHex)
     }
     /// Accent as a shape (the wave, dots, progress). Matches Zone for iPhone's tone on cream.
     @MainActor static func accentGraphic(_ scheme: ColorScheme) -> Color {

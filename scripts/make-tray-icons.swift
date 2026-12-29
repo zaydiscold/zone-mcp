@@ -5,8 +5,8 @@
 //   swift scripts/make-tray-icons.swift assets/windows
 //
 // It writes ten tray icons, tray-<face>-<taskbar>.ico (faces: running, receiving, receiving2,
-// stopped, attention; taskbars: dark, light), and zone.ico, the program's own icon (the dark
-// plate of the Mac app icon). Add `--preview FILE.png` to also write one sheet of every
+// stopped, attention; taskbars: dark, light). The program's own icon, zone.ico, comes from
+// scripts/make-icons.swift. Add `--preview FILE.png` to also write one sheet of every
 // drawing, enlarged, on both taskbar colors, to look at.
 import AppKit
 
@@ -118,36 +118,6 @@ func tray(_ face: Face, _ taskbar: Taskbar, _ side: Int) -> NSBitmapImageRep {
     }
 }
 
-/// The program's icon: the dark plate, cream Z and purple dot of the Mac app icon, without
-/// the Mac's margin and shadow (Windows icons fill their square).
-func plate(_ side: Int) -> NSBitmapImageRep {
-    bitmap(side) { s in
-        let inset = s >= 32 ? s * 0.03 : 0
-        let rect = NSRect(x: inset, y: inset, width: s - inset * 2, height: s - inset * 2)
-        color(0x2A2A2A).setFill()
-        NSBezierPath(roundedRect: rect, xRadius: s * 0.2, yRadius: s * 0.2).fill()
-
-        let dot = max(3, (s * 0.15).rounded())
-        let gap = max(1, (s * 0.03).rounded())
-        var size = s * 0.74
-        var font = serif(size, .semibold)
-        var letter = NSAttributedString(string: "Z", attributes: [.font: font, .foregroundColor: color(0xF1E9D2)])
-        func inkBounds() -> NSRect { letter.boundingRect(with: NSSize(width: 1000, height: 1000), options: [.usesDeviceMetrics]) }
-        while inkBounds().width + gap + dot > s * 0.74 && size > 4 {
-            size -= 0.25
-            font = serif(size, .semibold)
-            letter = NSAttributedString(string: "Z", attributes: [.font: font, .foregroundColor: color(0xF1E9D2)])
-        }
-        let bounds = inkBounds()
-        let total = bounds.width + gap + dot
-        let left = ((s - total) / 2).rounded()
-        let baseline = ((s - font.capHeight) / 2).rounded()
-        letter.draw(at: NSPoint(x: left - bounds.minX, y: baseline + font.descender))
-        color(0x9B7DFF).setFill()
-        circle(left + bounds.width + gap + dot / 2, baseline + dot / 2, dot / 2).fill()
-    }
-}
-
 /// Writes an .ico file: a list of pictures, each stored as a PNG.
 func writeIcon(_ pictures: [NSBitmapImageRep], to url: URL) throws {
     let images = pictures.map { $0.representation(using: .png, properties: [:])! }
@@ -174,7 +144,6 @@ for taskbar in Taskbar.allCases {
         try writeIcon(traySizes.map { tray(face, taskbar, $0) }, to: folder.appendingPathComponent("tray-\(face.rawValue)-\(taskbar.rawValue).ico"))
     }
 }
-try writeIcon([16, 20, 24, 32, 40, 48, 64, 256].map(plate), to: folder.appendingPathComponent("zone.ico"))
 
 // A sheet to look at: every face at 16, 20, 24 and 32 pixels, eight times enlarged with hard
 // pixel edges, and at its real size beside it, on a dark and a light taskbar.
@@ -182,7 +151,7 @@ if let previewPath {
     let shown = [16, 20, 24, 32]
     let scale = 8
     let cell = 32 * scale + 24
-    let width = 20 + Face.allCases.count * cell + cell
+    let width = 20 + Face.allCases.count * cell
     let rowHeight = 32 * scale + 20
     let height = 20 + Taskbar.allCases.count * shown.count * rowHeight
     let sheet = NSBitmapImageRep(
@@ -206,11 +175,9 @@ if let previewPath {
                 picture.draw(in: NSRect(x: x + side * scale + 6, y: y, width: side, height: side), from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: false, hints: [.interpolation: NSImageInterpolation.none.rawValue])
                 x += cell
             }
-            let app = plate(side)
-            app.draw(in: NSRect(x: x, y: y, width: side * scale, height: side * scale), from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: false, hints: [.interpolation: NSImageInterpolation.none.rawValue])
         }
     }
     NSGraphicsContext.restoreGraphicsState()
     try sheet.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: previewPath))
 }
-print("Wrote \(Taskbar.allCases.count * Face.allCases.count) tray icons and zone.ico to \(folder.path)")
+print("Wrote \(Taskbar.allCases.count * Face.allCases.count) tray icons to \(folder.path)")

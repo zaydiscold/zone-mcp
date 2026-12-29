@@ -280,7 +280,7 @@ pub fn route(head: &RequestHead, state: &WebState, nonce: &str) -> Reply {
                 }
                 return locked(nonce);
             }
-            if has_session(head, state) { page(nonce, state) } else { locked(nonce) }
+            if has_session(head, state) { page(PAGE, nonce, state) } else { locked(nonce) }
         }
         "/api/status" if get => guarded(head, state, |db| status(db, state)),
         "/api/items" if get => guarded(head, state, |db| items(db, &head.query)),
@@ -315,7 +315,7 @@ pub fn route(head: &RequestHead, state: &WebState, nonce: &str) -> Reply {
                 return locked(nonce);
             }
             if has_session(head, state) {
-                html(StatusCode::OK, FLASH_PAGE.replace("__NONCE__", nonce))
+                page(FLASH_PAGE, nonce, state)
             } else {
                 locked(nonce)
             }
@@ -465,13 +465,13 @@ fn html(status: StatusCode, body: String) -> Reply {
     reply
 }
 
-/// The page, drawn from its first moment in the appearance and accent chosen in Settings.
-fn page(nonce: &str, state: &WebState) -> Reply {
+/// A page, drawn from its first moment in the appearance and accent chosen in Settings.
+fn page(page: &str, nonce: &str, state: &WebState) -> Reply {
     let look = match state.db.try_lock() {
         Ok(db) => Look::of(&db),
         Err(_) => Look::default(),
     };
-    html(StatusCode::OK, PAGE.replace("__NONCE__", nonce).replace("__THEME__", look.theme).replace("__ACCENT__", &look.accent).replace("__VERSION__", env!("CARGO_PKG_VERSION")))
+    html(StatusCode::OK, page.replace("__NONCE__", nonce).replace("__THEME__", look.theme).replace("__ACCENT__", &look.accent).replace("__VERSION__", env!("CARGO_PKG_VERSION")))
 }
 
 fn locked(nonce: &str) -> Reply {

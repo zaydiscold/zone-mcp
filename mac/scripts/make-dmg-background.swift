@@ -11,7 +11,8 @@ let size = NSSize(width: 640, height: 420)
 let paper = NSColor(srgbRed: 0xF1 / 255, green: 0xE9 / 255, blue: 0xD2 / 255, alpha: 1)
 let ink = NSColor(srgbRed: 0x33 / 255, green: 0x33 / 255, blue: 0x33 / 255, alpha: 1)
 let muted = NSColor(srgbRed: 0x55 / 255, green: 0x55 / 255, blue: 0x55 / 255, alpha: 1)
-let accent = NSColor(srgbRed: 0x7A / 255, green: 0x5A / 255, blue: 0xF0 / 255, alpha: 1)
+// Ember, the dot of the app icon, in its tone for cream (as on the locked page).
+let accent = NSColor(srgbRed: 0xD1 / 255, green: 0x42 / 255, blue: 0x00 / 255, alpha: 1)
 
 func serif(_ points: CGFloat, _ weight: NSFont.Weight = .semibold) -> NSFont {
     let base = NSFont.systemFont(ofSize: points, weight: weight)

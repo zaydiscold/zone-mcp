@@ -17,12 +17,13 @@ it is sent, so it never flashes the wrong face.
 
 The accent is used sparingly, as in the apps: the wordmark's dot, the state light, search
 marks, the calendar's dots, focus rings, your own turns in a meeting, and the tiles of the Flash
-picture. The favicon and locked-page mark use Zone's signature Ember orange dot (`#FFA341` on dark,
+picture. The favicon is the app icon, and the locked page's mark uses Zone's signature Ember orange dot (`#FFA341` on dark,
 `#D14200` on light) for instant recognition alongside the iPhone's live recording dot. The main action
 is an ink key (cream on charcoal, charcoal on cream), never the accent. On the library page
 the accent is one of the iPhone app's five (`AccentChoice`: violet, ice, ember, mint, rose),
-matching Zone 1.0.6+ tones: bright on dark paper (`#C48AFF`, `#A5D6E4`, `#FFA341`, `#8CE6BE`, `#F6ACBE`),
-with deeper graphic and text tones on cream. Until one is chosen in Settings it follows the
+in its tones: bright on dark paper (`#BCA2FD`, `#69CCE7`, `#FDAE6A`, `#62D3A5`, `#FAA8BB`),
+deeper on cream (`#7149E8`, `#0C718D`, `#B34315`, `#0C764D`, `#B9365F`), each readable as text.
+The Flash page follows the same choice. Until one is chosen in Settings it follows the
 iPhone's accent when the phone reports one, else violet.
 
 Kinds have no colors of their own (2026-11-18, "Paper"): the iPhone app has one accent and

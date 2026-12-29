@@ -1,16 +1,16 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="__THEME__" data-accent="__ACCENT__">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark light">
 <meta name="referrer" content="no-referrer">
 <title>Flash, Zone</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232a2a2a'/%3E%3Ccircle cx='16' cy='16' r='6' fill='%23ffa341'/%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='221.5 182 660 660'%3E%3Crect x='221.5' y='182' width='660' height='660' rx='140' fill='%232a2a2a'/%3E%3Cpath fill='%23f1e9d2' d='M336 335H616L433 688C540 684 591 684 616 566h1.5L615 690H326L509 336C400 341 359 342 333.5 445H332z'/%3E%3Ccircle cx='702.5' cy='614' r='75' fill='%23ffa341'/%3E%3C/svg%3E">
 <link rel="preload" href="/font/zone-serif.woff2" as="font" type="font/woff2" crossorigin>
 <style nonce="__NONCE__">
 /* Zone's look, as on the history page, the iPhone app and Zone for Mac: warm paper and ink,
-   one purple accent, a serif for the wordmark, headings and numbers, flat surfaces with 1 pt
+   the accent and appearance chosen in Settings, a serif for the wordmark, headings and numbers, flat surfaces with 1 pt
    rules and hard-edged shadows. Zone Serif is Charis SemiBold (SIL Global, OFL 1.1), subset
    and renamed, served by zone itself: see assets/fonts. */
 @font-face {
@@ -32,9 +32,10 @@
   --rule-strong: rgba(241, 233, 210, 0.3);
   --hover: rgba(241, 233, 210, 0.07);
   --press: rgba(241, 233, 210, 0.12);
-  --accent: #9b7dff;
-  --accent-text: #a68bff;
-  --accent-wash: rgba(155, 125, 255, 0.2);
+  /* The accent, as on the history page: a tone for dark paper and one for cream. */
+  --ad: #bca2fd; --al: #7149e8;
+  --accent: var(--ad); --accent-text: var(--accent);
+  --accent-wash: color-mix(in srgb, var(--accent) 20%, transparent);
   --on-ink: #2a2a2a;
   --alarm: #ff6b6b;
   --shadow: rgba(0, 0, 0, 0.5);
@@ -47,8 +48,31 @@
   --settle: cubic-bezier(0.22, 1, 0.36, 1);
   --bar: 60px;
 }
+:root[data-accent="ice"] { --ad: #69cce7; --al: #0c718d; }
+:root[data-accent="ember"] { --ad: #fdae6a; --al: #b34315; }
+:root[data-accent="mint"] { --ad: #62d3a5; --al: #0c764d; }
+:root[data-accent="rose"] { --ad: #faa8bb; --al: #b9365f; }
+:root[data-theme="light"] {
+  --paper: #f1e9d2;
+  --card: #f7f2e4;
+  --field: #f6efdb;
+  --ink: #333333;
+  --muted: #555555;
+  --quiet: #686660;
+  --faint: rgba(51, 51, 51, 0.5);
+  --rule: rgba(51, 51, 51, 0.18);
+  --rule-strong: rgba(51, 51, 51, 0.32);
+  --hover: rgba(51, 51, 51, 0.06);
+  --press: rgba(51, 51, 51, 0.11);
+  --accent: var(--al);
+  --on-ink: #f1e9d2;
+  --alarm: #b3261e;
+  --shadow: rgba(0, 0, 0, 0.16);
+  --tile-empty: rgba(51, 51, 51, 0.08);
+  --tile-done: rgba(51, 51, 51, 0.3);
+}
 @media (prefers-color-scheme: light) {
-  :root {
+  :root[data-theme="auto"] {
     --paper: #f1e9d2;
     --card: #f7f2e4;
     --field: #f6efdb;
@@ -60,9 +84,7 @@
     --rule-strong: rgba(51, 51, 51, 0.32);
     --hover: rgba(51, 51, 51, 0.06);
     --press: rgba(51, 51, 51, 0.11);
-    --accent: #7a5af0;
-    --accent-text: #6a4bdb;
-    --accent-wash: rgba(122, 90, 240, 0.16);
+    --accent: var(--al);
     --on-ink: #f1e9d2;
     --alarm: #b3261e;
     --shadow: rgba(0, 0, 0, 0.16);
@@ -70,6 +92,8 @@
     --tile-done: rgba(51, 51, 51, 0.3);
   }
 }
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"] { color-scheme: dark; }
 * { box-sizing: border-box; }
 html { -webkit-text-size-adjust: 100%; }
 body {
@@ -183,8 +207,8 @@ h1 { margin: 0; font: 600 38px/1.08 var(--serif); letter-spacing: -0.015em; text
 .chip .swatch i:nth-child(3) { background: #6aa8ff; }
 /* The state light, as in Zone for Mac: a ring that grows and fades while it looks. */
 .chip .dot { position: relative; width: 7px; height: 7px; border-radius: 50%; background: rgba(241, 233, 210, 0.5); }
-.chip .dot::after { content: ""; position: absolute; inset: -4px; border-radius: 50%; border: 1.5px solid #9b7dff; opacity: 0; }
-.chip.on .dot, .chip.live .dot { background: #9b7dff; }
+.chip .dot::after { content: ""; position: absolute; inset: -4px; border-radius: 50%; border: 1.5px solid var(--ad); opacity: 0; }
+.chip.on .dot, .chip.live .dot { background: var(--ad); }
 .chip.done .dot { background: #f1e9d2; }
 .cover {
   position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px;
@@ -1095,7 +1119,7 @@ select {
     if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
     const ctx = canvas.getContext("2d");
     ctx.clearRect(0, 0, w, h);
-    const color = layout.colors ? layout.colors.accent : [155, 125, 255, 1];
+    const color = layout.colors ? layout.colors.accent : [188, 162, 253, 1];
     const rgb = Math.round(color[0]) + ", " + Math.round(color[1]) + ", " + Math.round(color[2]);
     const mid = h / 2, amplitude = h / 2 - dpr, count = Math.max(24, Math.round(canvas.clientWidth / 7));
     const interval = 0.05, phase0 = (time / interval) % 1, newest = Math.floor(time / interval) * interval;
