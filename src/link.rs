@@ -210,14 +210,28 @@ pub async fn bind(key: SecretKey) -> Result<Endpoint> {
     builder.bind().await.map_err(|e| anyhow!("cannot start the iroh endpoint: {e}"))
 }
 
+/// Maximum concurrent incoming handshakes/sessions so a retrying or stale peer cannot spawn
+/// unbounded tasks.
+const MAX_CONCURRENT_INCOMING: usize = 64;
+
 /// Accepts sessions until the endpoint closes.
 pub async fn accept_loop(endpoint: Endpoint, state: Arc<LinkState>) {
     let noise = Arc::new(Mutex::new(HashMap::<String, (std::time::Instant, u64)>::new()));
+    let permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_INCOMING));
     while let Some(incoming) = endpoint.accept().await {
-        let state = state.clone();
         let from = describe_incoming(&incoming.remote_addr());
+        let Ok(permit) = permits.clone().try_acquire_owned() else {
+            if let Some(earlier) = handshake_noise(&noise, &from) {
+                let more = if earlier > 0 { format!(" ({earlier} more from there since the last line about it)") } else { String::new() };
+                warn!("link: dropped incoming connection from {from}: too many concurrent handshakes{more}");
+            }
+            drop(incoming);
+            continue;
+        };
+        let state = state.clone();
         let noise = noise.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             let Err(error) = serve_connection(incoming, state).await else { return };
             match error.downcast_ref::<HandshakeFailed>() {
                 Some(failed) => {

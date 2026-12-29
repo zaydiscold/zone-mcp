@@ -897,6 +897,12 @@ impl Db {
         Ok(self.conn.query_row("PRAGMA data_version", [], |row| row.get(0))?)
     }
 
+    /// Total rows inserted, updated or deleted through this connection since it opened.
+    /// Combined with `data_version()`, this detects both external and in-process writes.
+    pub fn total_changes(&self) -> u64 {
+        self.conn.total_changes()
+    }
+
     pub fn sqlite_version(&self) -> String {
         self.conn.query_row("SELECT sqlite_version()", [], |row| row.get(0)).unwrap_or_default()
     }

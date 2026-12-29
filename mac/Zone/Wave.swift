@@ -16,7 +16,7 @@ struct FlowingWave: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 60, paused: reduceMotion || energy <= 0)) { timeline in
+        TimelineView(.animation(minimumInterval: 1.0 / 24, paused: reduceMotion || energy <= 0)) { timeline in
             let time = reduceMotion ? 12.0 : timeline.date.timeIntervalSinceReferenceDate
             Canvas { context, size in
                 draw(in: &context, size: size, time: time)
