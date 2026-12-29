@@ -34,8 +34,8 @@ use crate::prompts;
 use crate::resources;
 use crate::tools::{self, Access};
 
-/// How often a running server looks at the agents switch, to tell its client when it changed.
-const WATCH_EVERY: Duration = Duration::from_secs(2);
+/// How often a running server checks whether the library changed and the agents switch flipped.
+const WATCH_EVERY: Duration = Duration::from_secs(10);
 
 /// The one tool a server offers while agent access is off. It has the name of the tool agents
 /// call first anyway, so one that tries finds out why at once.
@@ -323,9 +323,21 @@ impl ServerHandler for ZoneServer {
     async fn on_initialized(&self, context: NotificationContext<RoleServer>) {
         let (db, told, peer) = (self.db.clone(), self.told.clone(), context.peer);
         tokio::spawn(async move {
+            let mut last_version: Option<i64> = None;
             loop {
                 tokio::time::sleep(WATCH_EVERY).await;
-                let Ok(on) = db.lock().map(|db| agents::enabled(&db)) else { return };
+                let on = match db.lock() {
+                    Ok(db) => {
+                        if let Ok(version) = db.data_version() {
+                            if last_version == Some(version) {
+                                continue;
+                            }
+                            last_version = Some(version);
+                        }
+                        agents::enabled(&db)
+                    }
+                    Err(_) => return,
+                };
                 // One message covers both lists of resources: MCP has no other for templates.
                 if !(tell(&[&told.tools], on, || peer.notify_tool_list_changed()).await
                     && tell(&[&told.prompts], on, || peer.notify_prompt_list_changed()).await

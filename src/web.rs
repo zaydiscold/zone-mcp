@@ -78,6 +78,32 @@ pub struct WebState {
     pub flash: FlashWorker,
     /// Meeting recordings phones sent, for the page to play. `None` serves none.
     pub audio: Option<Arc<AudioStore>>,
+    /// Cached DB-derived parts of `/api/status`, invalidated on any DB write.
+    pub status_cache: Mutex<Option<StatusCache>>,
+}
+
+/// Snapshot of the DB-derived portion of `/api/status` so repeated 5s page polls do zero
+/// table/index scans while the library is unchanged.
+pub struct StatusCache {
+    data_version: i64,
+    total_changes: u64,
+    devices: Vec<crate::db::Device>,
+    by_phone: Vec<(Option<String>, i64)>,
+    by_kind: Map<String, Value>,
+    by_source: Map<String, Value>,
+    folded: i64,
+    notes_all: i64,
+    notes_done: i64,
+    link_sync: Option<f64>,
+    backup_sync: Option<f64>,
+    flash_sync: Option<f64>,
+    recordings_mark: String,
+    total: i64,
+    done: i64,
+    removed: i64,
+    backup_folder: Option<String>,
+    computer_name: String,
+    look: Value,
 }
 
 /// Loads the web token, creating it the first time.
@@ -1231,74 +1257,138 @@ fn status(db: &mut Db, state: &WebState) -> Result<Value> {
     if erase_is_due(now) {
         db.erase_old_removed(now)?;
     }
-    // The page counts a voice note once: its recording is folded into the note. The same for
-    // each phone's count, so the phones add up to the total.
-    let shown = Filter { fold_note_recordings: true, ..Filter::default() };
-    let by_phone = db.counts_by_phone_filtered(&shown)?;
-    let devices = db.devices()?;
-    let count_of = |phone_id: &Option<String>| by_phone.iter().find(|(id, _)| id.is_some() && id == phone_id).map(|(_, n)| *n).unwrap_or(0);
-    let phones: Vec<Value> = devices.iter().map(|d| phone_json(d, count_of(&d.phone_id), now)).collect();
-    // Items no paired phone is recorded for: read from a backup folder, or sent by a phone
-    // that has since been unpaired.
-    let paired: Vec<&String> = devices.iter().filter_map(|d| d.phone_id.as_ref()).collect();
-    let from_none: i64 = by_phone.iter().filter(|(id, _)| id.is_none()).map(|(_, n)| *n).sum();
-    let from_unpaired: i64 = by_phone.iter().filter(|(id, _)| id.as_ref().is_some_and(|id| !paired.contains(&id))).map(|(_, n)| *n).sum();
 
-    let mut by_kind = Map::new();
-    for (kind, count) in db.counts_by_kind_filtered(&shown)? {
-        by_kind.insert(kind, json!(count));
-    }
-    let mut by_source = Map::new();
-    for (kind, source, count) in db.counts_by_kind_and_source()? {
-        if kind == "dictation"
-            && let Some(source) = source {
+    let data_version = db.data_version()?;
+    let total_changes = db.total_changes();
+    let mut cache_guard = state.status_cache.lock().ok();
+    let cache_hit = cache_guard
+        .as_deref()
+        .and_then(|opt| opt.as_ref())
+        .is_some_and(|c| c.data_version == data_version && c.total_changes == total_changes);
+
+    if !cache_hit {
+        // The page counts a voice note once: its recording is folded into the note. The same for
+        // each phone's count, so the phones add up to the total.
+        let shown = Filter { fold_note_recordings: true, ..Filter::default() };
+        let by_phone = db.counts_by_phone_filtered(&shown)?;
+        let devices = db.devices()?;
+        let mut by_kind = Map::new();
+        for (kind, count) in db.counts_by_kind_filtered(&shown)? {
+            by_kind.insert(kind, json!(count));
+        }
+        let mut by_source = Map::new();
+        for (kind, source, count) in db.counts_by_kind_and_source()? {
+            if kind == "dictation"
+                && let Some(source) = source
+            {
                 by_source.insert(source, json!(count));
             }
+        }
+        let folded = db.count_folded(&shown)?;
+        if folded > 0
+            && let Some(count) = by_source.get("note").and_then(Value::as_i64)
+        {
+            if count > folded {
+                by_source.insert("note".to_string(), json!(count - folded));
+            } else {
+                by_source.remove("note");
+            }
+        }
+        let notes = Filter { kinds: vec!["note".to_string()], ..Filter::default() };
+        let notes_all = by_kind.get("note").and_then(Value::as_i64).unwrap_or(0);
+        let notes_done = db.count_processed(&notes)?;
+        let link_sync = db.meta_f64("last_sync_link")?;
+        let backup_sync = db.meta_f64("last_sync_backup")?;
+        let flash_sync = db.meta_f64("last_sync_flash")?;
+        let recordings_mark = db.recordings_mark()?;
+        let total: i64 = by_kind.values().filter_map(Value::as_i64).sum();
+        let done = db.count_processed(&Filter::default())?;
+        let removed = db.removed_count()?;
+        let backup_folder = db.meta_get("backup_folder")?;
+        let computer_name = db.computer_name_or(&state.computer_name);
+        let look = Look::from(db.meta_get(SETTING_APPEARANCE)?, db.meta_get(SETTING_ACCENT)?, &devices).json();
+        let fresh = StatusCache {
+            data_version,
+            total_changes,
+            devices,
+            by_phone,
+            by_kind,
+            by_source,
+            folded,
+            notes_all,
+            notes_done,
+            link_sync,
+            backup_sync,
+            flash_sync,
+            recordings_mark,
+            total,
+            done,
+            removed,
+            backup_folder,
+            computer_name,
+            look,
+        };
+        if let Some(guard) = cache_guard.as_deref_mut() {
+            *guard = Some(fresh);
+        }
     }
-    let folded = db.count_folded(&shown)?;
-    if folded > 0 && let Some(count) = by_source.get("note").and_then(Value::as_i64) {
-        if count > folded { by_source.insert("note".to_string(), json!(count - folded)); } else { by_source.remove("note"); }
-    }
-    let notes = Filter { kinds: vec!["note".to_string()], ..Filter::default() };
-    let notes_all = db.count(&notes)?;
-    let notes_done = db.count_processed(&notes)?;
-    let link_sync = db.meta_f64("last_sync_link")?;
-    let backup_sync = db.meta_f64("last_sync_backup")?;
-    let total = db.count(&shown)?;
-    let done = db.count_processed(&Filter::default())?;
-    let removed = db.removed_count()?;
-    let backup_folder = db.meta_get("backup_folder")?;
+
+    let cached = cache_guard
+        .as_deref()
+        .and_then(|opt| opt.as_ref())
+        .ok_or_else(|| anyhow::anyhow!("status cache lock poisoned"))?;
+
+    let count_of = |phone_id: &Option<String>| {
+        cached.by_phone.iter().find(|(id, _)| id.is_some() && id == phone_id).map(|(_, n)| *n).unwrap_or(0)
+    };
+    let phones: Vec<Value> = cached.devices.iter().map(|d| phone_json(d, count_of(&d.phone_id), now)).collect();
+    // Items no paired phone is recorded for: read from a backup folder, or sent by a phone
+    // that has since been unpaired.
+    let paired: Vec<&String> = cached.devices.iter().filter_map(|d| d.phone_id.as_ref()).collect();
+    let from_none: i64 = cached.by_phone.iter().filter(|(id, _)| id.is_none()).map(|(_, n)| *n).sum();
+    let from_unpaired: i64 = cached
+        .by_phone
+        .iter()
+        .filter(|(id, _)| id.as_ref().is_some_and(|id| !paired.contains(&id)))
+        .map(|(_, n)| *n)
+        .sum();
     let (relay_connected, relay_url, backup_folder_state) = match state.info.lock() {
-        Ok(info) => (info.relay_connected, info.relay_url.clone(), crate::tools::backup_folder_state(Some(&info), backup_folder.as_deref(), now)),
+        Ok(info) => (
+            info.relay_connected,
+            info.relay_url.clone(),
+            crate::tools::backup_folder_state(Some(&info), cached.backup_folder.as_deref(), now),
+        ),
         Err(_) => (false, None, Value::Null),
     };
-    let look = Look::from(db.meta_get(SETTING_APPEARANCE)?, db.meta_get(SETTING_ACCENT)?, &devices);
     Ok(json!({
-        "computer": { "name": db.computer_name_or(&state.computer_name), "endpoint_id": state.endpoint_id, "version": env!("CARGO_PKG_VERSION") },
+        "computer": { "name": cached.computer_name, "endpoint_id": state.endpoint_id, "version": env!("CARGO_PKG_VERSION") },
         "relay": { "connected": relay_connected, "url": relay_url },
         "phones": phones,
         "items_without_a_phone": { "none_recorded": from_none, "unpaired": from_unpaired },
-        "last_sync": { "link_age_s": age(link_sync), "backup_age_s": age(backup_sync) },
-        "backup_folder": backup_folder,
+        "last_sync": { "link_age_s": age(cached.link_sync), "backup_age_s": age(cached.backup_sync) },
+        "backup_folder": cached.backup_folder,
         "backup_folder_state": backup_folder_state,
         "items": {
-            "total": total,
-            "by_kind": by_kind,
-            "dictations_by_source": by_source,
-            "folded": folded,
-            "notes_open": notes_all - notes_done,
-            "notes_done": notes_done,
-            "removed": removed,
+            "total": cached.total,
+            "by_kind": cached.by_kind,
+            "dictations_by_source": cached.by_source,
+            "folded": cached.folded,
+            "notes_open": cached.notes_all - cached.notes_done,
+            "notes_done": cached.notes_done,
+            "removed": cached.removed,
         },
-        "look": look.json(),
+        "look": cached.look,
         // Changes whenever anything arrives or is marked, here or by an agent, so the page
         // knows to refresh.
         "revision": format!(
-            "{total}:{done}:{removed}:{}:{}:{}:{}",
-            link_sync.unwrap_or(0.0),
-            backup_sync.unwrap_or(0.0),
-            db.meta_f64("last_sync_flash")?.unwrap_or(0.0),
-            db.recordings_mark()?
+            "{}:{}:{}:{}:{}:{}:{}",
+            cached.total,
+            cached.done,
+            cached.removed,
+            cached.link_sync.unwrap_or(0.0),
+            cached.backup_sync.unwrap_or(0.0),
+            cached.flash_sync.unwrap_or(0.0),
+            cached.recordings_mark
         ),
     }))
 }
@@ -1338,6 +1428,7 @@ mod tests {
             // Long enough that every answer is given after its picture was taken in.
             flash: FlashWorker::start_waiting(db, std::time::Duration::from_secs(60)),
             audio: None,
+            status_cache: Mutex::new(None),
         }
     }
 
